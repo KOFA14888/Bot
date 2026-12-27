@@ -1,0 +1,8 @@
+# build outputs and device-side working data (not part of the sources)
+native/build/
+dist/
+work/
+dump_out/
+__pycache__/
+*.pyc
+*.o
