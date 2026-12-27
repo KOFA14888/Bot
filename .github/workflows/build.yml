@@ -77,10 +77,12 @@ jobs:
       - name: diagnostics
         if: failure()
         run: |
-          f=dist/patch.log
-          [ -f "$f" ] || { echo "::error::patch.log не создан"; exit 0; }
-          tail -n 30 "$f" | sed -e 's/%/%25/g' -e 's/\r//g' | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error::${line}"
+          for f in dist/patch.log dist/release.log; do
+            [ -f "$f" ] || continue
+            echo "::error::--- $f"
+            tail -n 25 "$f" | sed -e 's/%/%25/g' -e 's/\r//g' | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::${line}"
+            done
           done
           exit 0
 
@@ -139,14 +141,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          notes="libstandoff.so + patched libmain.so + loader.apk для Standoff 2 1.2.0 (arm64).
-          Установка: adb install -r loader.apk, открыть Loader, «Проверить устройство» -> «Установить мод».
-          Либо без APK: python injector/deploy_adb.py deploy --temp-root"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/libstandoff.so dist/libmain.so dist/loader.apk dist/*.sha256 --clobber
-          else
-            gh release create "$tag" dist/libstandoff.so dist/libmain.so dist/loader.apk dist/*.sha256 \
-              --title "Standoff 2 mod $tag" --notes "$notes"
-          fi
+          set -o pipefail
+          {
+            tag="${GITHUB_REF_NAME}"
+            echo "token identity: $(gh api user -q .login 2>&1 || true)"
+            notes="libstandoff.so + пропатченный libmain.so + loader.apk для Standoff 2 1.2.0 (arm64).
+          Установка через APK: adb install -r loader.apk, открыть Loader, «Проверить устройство» -> «Установить мод».
+          Установка без APK: python injector/deploy_adb.py deploy --temp-root
+          API мода: x86 эквивалента нет, только arm64."
+            files=(dist/libstandoff.so dist/libmain.so dist/loader.apk)
+            for f in dist/*.sha256; do [ -f "$f" ] && files+=("$f"); done
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+                --title "Standoff 2 mod $tag" --notes "$notes"
+            fi
+          } 2>&1 | tee dist/release.log
+
+      - name: diagnostics (release)
+        if: failure()
+        run: |
+          f=dist/release.log
+          [ -f "$f" ] || { echo "::error::release.log не создан"; exit 0; }
+          tail -n 25 "$f" | sed -e 's/%/%25/g' -e 's/\r//g' | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::${line}"
+          done
+          exit 0
