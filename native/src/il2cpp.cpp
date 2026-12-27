@@ -12,8 +12,8 @@ Api g;
 
 static bool runtime_ready(uintptr_t b) {
     uint64_t p = 0, q = 0;
-    if (!safe_read_u64(b + off::kIl2CppRuntimeSlot, p) || !p) return false;
-    if (!safe_read_u64(p + off::kIl2CppRuntimeClass, q) || !q) return false;
+    if (!safe_read_u64(b + off::cur().kIl2CppRuntimeSlot, p) || !p) return false;
+    if (!safe_read_u64(p + off::cur().kIl2CppRuntimeClass, q) || !q) return false;
     return true;
 }
 
@@ -25,22 +25,22 @@ bool Api::init(uintptr_t libunity_base) {
         static int waited = 0;
         if (++waited % 10 == 1) {
             uint64_t p = 0, q = 0;
-            safe_read_u64(base + off::kIl2CppRuntimeSlot, p);
-            if (p) safe_read_u64(p + off::kIl2CppRuntimeClass, q);
+            safe_read_u64(base + off::cur().kIl2CppRuntimeSlot, p);
+            if (p) safe_read_u64(p + off::cur().kIl2CppRuntimeClass, q);
             LOGI("il2cpp not ready yet (slot=%p class=%p, %d)", reinterpret_cast<void*>(p), reinterpret_cast<void*>(q), waited);
         }
         return false;
     }
-    domain_get = reinterpret_cast<decltype(domain_get)>(base + off::kDomainGet);
-    thread_attach = reinterpret_cast<decltype(thread_attach)>(base + off::kThreadAttach);
-    class_from_name = reinterpret_cast<decltype(class_from_name)>(base + off::kClassFromName);
-    class_get_method_from_name = reinterpret_cast<decltype(class_get_method_from_name)>(base + off::kClassGetMethodFromName);
-    class_get_type = reinterpret_cast<decltype(class_get_type)>(base + off::kClassGetType);
-    type_get_object = reinterpret_cast<decltype(type_get_object)>(base + off::kTypeGetObject);
-    domain_assembly_open = reinterpret_cast<decltype(domain_assembly_open)>(base + off::kDomainAssemblyOpen);
-    assembly_get_image = reinterpret_cast<decltype(assembly_get_image)>(base + off::kAssemblyGetImage);
-    object_get_class = reinterpret_cast<decltype(object_get_class)>(base + off::kObjectGetClass);
-    class_get_name = reinterpret_cast<decltype(class_get_name)>(base + off::kClassGetName);
+    domain_get = reinterpret_cast<decltype(domain_get)>(base + off::cur().kDomainGet);
+    thread_attach = reinterpret_cast<decltype(thread_attach)>(base + off::cur().kThreadAttach);
+    class_from_name = reinterpret_cast<decltype(class_from_name)>(base + off::cur().kClassFromName);
+    class_get_method_from_name = reinterpret_cast<decltype(class_get_method_from_name)>(base + off::cur().kClassGetMethodFromName);
+    class_get_type = reinterpret_cast<decltype(class_get_type)>(base + off::cur().kClassGetType);
+    type_get_object = reinterpret_cast<decltype(type_get_object)>(base + off::cur().kTypeGetObject);
+    domain_assembly_open = reinterpret_cast<decltype(domain_assembly_open)>(base + off::cur().kDomainAssemblyOpen);
+    assembly_get_image = reinterpret_cast<decltype(assembly_get_image)>(base + off::cur().kAssemblyGetImage);
+    object_get_class = reinterpret_cast<decltype(object_get_class)>(base + off::cur().kObjectGetClass);
+    class_get_name = reinterpret_cast<decltype(class_get_name)>(base + off::cur().kClassGetName);
     domain = domain_get ? domain_get() : nullptr;
     if (!domain || !class_from_name) {
         LOGE("il2cpp init failed (domain=%p)", domain);

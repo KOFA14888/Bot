@@ -99,6 +99,95 @@ namespace hpcomp {
 constexpr uint32_t kPlayerRef = 0x48;  // yzk<cxw> on PlayerControlsComponent (base of HpComponent)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Version table. A game update shifts RVAs, so the numbers above are valid for exactly one build.
+// `Profile` groups one build's numbers, `kProfiles` lists the builds this binary knows, and
+// `resolve()` picks one from the identity of the loaded libunity.so. An unknown build matches
+// nothing -> the mod logs the measured identity and installs no hooks, instead of calling shifted
+// addresses and crashing the game.
+//
+// Adding a version: copy the initializer, put that build's numbers in it, label it, add it to
+// kProfiles (see HANDOFF.md).
+struct Profile {
+    const char* label;                          // shown in the log and in the menu (Инфо)
+    uint64_t kLibUnityExtent;                   // max(p_vaddr + p_memsz) over PT_LOAD
+    uint64_t kLibUnitySize;                     // file size on disk
+    uint32_t  kAssemblyGetImage;
+    uint32_t  kCameraGetMain;
+    uint32_t  kCameraPixelHeight;
+    uint32_t  kCameraPixelWidth;
+    uint32_t  kCameraWorldToScreen;
+    uint32_t  kClassFromName;
+    uint32_t  kClassGetMethodFromName;
+    uint32_t  kClassGetName;
+    uint32_t  kClassGetType;
+    uint32_t  kContainerTryResolve;
+    uint32_t  kCxwKwts;
+    uint32_t  kCxwWxad;
+    uint32_t  kDomainAssemblyOpen;
+    uint32_t  kDomainGet;
+    uint32_t  kFindObjectsOfType;
+    uint32_t  kIl2CppRuntimeClass;
+    uint32_t  kIl2CppRuntimeSlot;
+    uint32_t  kInjectEvent;
+    uint32_t  kLnxNdem;
+    uint32_t  kLnxXxsp;
+    uint32_t  kObjectGetClass;
+    uint32_t  kPhysicsRaycast;
+    uint32_t  kThreadAttach;
+    uint32_t  kTransformGetPosition;
+    uint32_t  kTypeGetObject;
+    uint32_t  kUnfZxxm;
+    uint32_t  kXvbCjng;
+};
+
+inline constexpr Profile kStandoff2_1_2_0{
+    "Standoff 2 1.2.0 (huawei)",
+    kLibUnityExtent,
+    kLibUnitySize,
+    kAssemblyGetImage,
+    kCameraGetMain,
+    kCameraPixelHeight,
+    kCameraPixelWidth,
+    kCameraWorldToScreen,
+    kClassFromName,
+    kClassGetMethodFromName,
+    kClassGetName,
+    kClassGetType,
+    kContainerTryResolve,
+    kCxwKwts,
+    kCxwWxad,
+    kDomainAssemblyOpen,
+    kDomainGet,
+    kFindObjectsOfType,
+    kIl2CppRuntimeClass,
+    kIl2CppRuntimeSlot,
+    kInjectEvent,
+    kLnxNdem,
+    kLnxXxsp,
+    kObjectGetClass,
+    kPhysicsRaycast,
+    kThreadAttach,
+    kTransformGetPosition,
+    kTypeGetObject,
+    kUnfZxxm,
+    kXvbCjng,
+};
+
+inline constexpr const Profile* kProfiles[] = {&kStandoff2_1_2_0};
+
+// Active profile; defaults to the measured build so code that runs before the module list exists still works.
+inline const Profile* g_active = &kStandoff2_1_2_0;
+inline const Profile& cur() { return *g_active; }
+
+// Matches the loaded libunity.so against the table; size == 0 skips the file-size check.
+inline const Profile* resolve(uint64_t extent, uint64_t size) {
+    for (const Profile* p : kProfiles) {
+        if (p->kLibUnityExtent == extent && (size == 0 || p->kLibUnitySize == size)) return p;
+    }
+    return nullptr;
+}
+
 }  // namespace off
 
 // ---- NOT CONFIRMED on this build (deliberately no constants defined) ------------------

@@ -247,7 +247,8 @@ void Menu::draw_tab_telegram(bool& changed) {
 
 void Menu::draw_tab_info(float fps, uint64_t now_ms) {
     const game::Stats& s = game::stats();
-    ImGui::Text("Standoff 2 1.2.0 · internal native");
+    ImGui::Text("Сборка: %s", game::build_status().c_str());
+    ImGui::Text("internal native");
     ImGui::Separator();
     ImGui::Text("FPS (render): %.0f", fps);
     ImGui::Text("Тиков игрока: %llu", (unsigned long long)s.ticks);

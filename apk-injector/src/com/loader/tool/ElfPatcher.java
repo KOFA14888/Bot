@@ -59,12 +59,29 @@ final class ElfPatcher {
         final String strategy;
         final String detail;
         final String payloadName;
+        /** Half-open file ranges this patch rewrote: the program header, the dynamic entry and the stub segment. */
+        final int[][] patchRanges;
 
-        Result(byte[] data, String strategy, String detail, String payloadName) {
+        Result(byte[] data, String strategy, String detail, String payloadName, int[][] patchRanges) {
             this.data = data;
             this.strategy = strategy;
             this.detail = detail;
             this.payloadName = payloadName;
+            this.patchRanges = patchRanges;
+        }
+
+        /** True when {@code other} is exactly this patched image - differences are allowed only inside patchRanges. */
+        boolean matchesPatched(byte[] other) {
+            if (other == null || other.length != data.length) return false;
+            for (int i = 0; i < data.length; i++) {
+                if (data[i] == other[i]) continue;
+                boolean inside = false;
+                for (int[] r : patchRanges) {
+                    if (i >= r[0] && i < r[1]) { inside = true; break; }
+                }
+                if (!inside) return false;
+            }
+            return true;
         }
     }
 
@@ -171,7 +188,11 @@ final class ElfPatcher {
                 "стратегия %s, phdr по 0x%x, seg va=0x%x off=0x%x size=%d, %s -> DT_INIT, dlopen@plt=0x%x",
                 kind, slot[6], segVa, segOff, stubLen, dynEntry[1] == DT_RELACOUNT ? "DT_RELACOUNT" : "DT_SYMBOLIC",
                 pltVa);
-        return new Result(out, kind, detail, libName);
+        return new Result(out, kind, detail, libName, new int[][] {
+            {hdr, hdr + 56},                       // the program header we spent
+            {(int) dynEntry[0], (int) dynEntry[0] + 16},  // DT_INIT
+            {s, s + stubLen},                      // stub + payload name
+        });
     }
 
     /** First file offset at or after {@code tableEnd} that already holds something. */
@@ -291,6 +312,72 @@ final class ElfPatcher {
             if (p[0] == PT_LOAD && va >= p[3] && va < p[3] + p[4]) return p[2] + (va - p[3]);
         }
         throw new IOException("vaddr 0x" + Long.toHexString(va) + " не отображён ни одним PT_LOAD");
+    }
+
+    /**
+     * Re-points an already patched library at a new payload name without touching anything structural: the stub
+     * segment created by an earlier deploy stays where it is, only its {@code adr} string is rewritten (and the segment
+     * is extended when the new name does not fit). This is the path for a device whose libmain.so is already patched and
+     * whose pristine copy could not be found in any APK - without it the only way forward would be a reinstall.
+     */
+    static Result repatchInPlace(byte[] src, String libName) throws IOException {
+        final ByteBuffer d = le(src);
+        final List<long[]> ph = readPhdrs(d, (int) u64(d, 0x20), u16(d, 0x36), u16(d, 0x38));
+        final int dynIdx = indexOf(ph, PT_DYNAMIC);
+        if (dynIdx < 0) throw new IOException("нет PT_DYNAMIC");
+        long init = 0;
+        final long dynOff = ph.get(dynIdx)[2], dynSize = ph.get(dynIdx)[4];
+        for (int k = 0; k < dynSize / 16; k++) {
+            final long tag = u64(d, (int) dynOff + k * 16);
+            if (tag == DT_NULL) break;
+            if (tag == DT_INIT) init = u64(d, (int) dynOff + k * 16 + 8);
+        }
+        if (init == 0) throw new IOException("файл не пропатчен (нет DT_INIT)");
+        long[] seg = null;
+        for (long[] p : ph) {
+            if (p[0] == PT_LOAD && p[3] == init && p[4] <= 0x400) seg = p;
+        }
+        if (seg == null) throw new IOException("DT_INIT указывает не на наш стаб");
+
+        // find the adr that loads the payload name
+        final int segOff = (int) seg[2];
+        final int insns = (int) (seg[4] / 4);
+        int strVa = -1;
+        for (int i = 0; i < insns; i++) {
+            final int w = (int) u32(d, segOff + i * 4);
+            if ((w & 0x9F000000) != 0x10000000) continue;
+            long imm = ((w >> 5) & 0x7FFFFL) << 2 | ((w >> 29) & 3L);
+            if ((imm & (1L << 20)) != 0) imm -= 1L << 21;
+            final long target = seg[3] + i * 4L + imm;
+            if (target >= seg[3] && target < seg[3] + seg[4]) { strVa = (int) target; break; }
+        }
+        if (strVa < 0) throw new IOException("в стабе нет adr на имя библиотеки");
+        final int strOff = segOff + (strVa - (int) seg[3]);
+        final byte[] nameBytes = (libName + "\u0000").getBytes("US-ASCII");
+        final long needEnd = (long) strOff + nameBytes.length;
+
+        byte[] out;
+        if (needEnd <= (long) segOff + seg[4]) {
+            out = Arrays.copyOf(src, src.length);
+            Arrays.fill(out, strOff, (int) (segOff + seg[4]), (byte) 0);   // clear the old name, keep the padding
+        } else {
+            if (segOff + seg[4] != src.length) {
+                throw new IOException("стаб не в конце файла, расширить сегмент нельзя");
+            }
+            out = Arrays.copyOf(src, (int) needEnd);
+        }
+        System.arraycopy(nameBytes, 0, out, strOff, nameBytes.length);
+        final ByteBuffer o = le(out);
+        final int hdr = (int) seg[6];
+        final long newSize = needEnd - segOff;
+        put64(o, hdr + 32, newSize);
+        put64(o, hdr + 40, newSize);
+
+        final String detail = String.format(java.util.Locale.US,
+                "стратегия re-patch: существующий стаб va=0x%x off=0x%x, имя -> %s, размер сегмента %d",
+                seg[3], seg[2], libName, newSize);
+        return new Result(out, "repatch", detail, libName,
+                new int[][] {{strOff, strOff + nameBytes.length}, {hdr, hdr + 56}});
     }
 
     /** True when DT_INIT already points at a small segment above the null page - i.e. our stub is in this file. */

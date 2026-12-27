@@ -10,6 +10,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -71,30 +73,6 @@ final class Deployer {
         }
     }
 
-    /** Extracts lib/arm64/libmain.so from the game's base.apk and writes it to {@code out}. */
-    static byte[] extractOriginal(File apk, File out) throws IOException {
-        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
-            java.util.zip.ZipEntry found = null;
-            final java.util.Enumeration<? extends java.util.zip.ZipEntry> e = zip.entries();
-            while (e.hasMoreElements()) {
-                final java.util.zip.ZipEntry z = e.nextElement();
-                final String n = z.getName();
-                if (n.endsWith("/libmain.so") && n.startsWith("lib/")) { found = z; break; }
-            }
-            if (found == null) throw new IOException("в base.apk нет lib/*/libmain.so");
-            try (InputStream in = zip.getInputStream(found)) {
-                final byte[] data = readAll(in);
-                if (data.length < 64 || data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') {
-                    throw new IOException("libmain.so внутри APK не ELF");
-                }
-                try (OutputStream os = new FileOutputStream(out)) {
-                    os.write(data);
-                }
-                return data;
-            }
-        }
-    }
-
     /**
      * Copies the game's libmain.so to shared storage, so a patch that does not fit this build can be diagnosed on a PC
      * instead of guessing from screenshots.
@@ -126,101 +104,114 @@ final class Deployer {
         try {
             final File payload = materialisePayload(ctx);
             final File cache = ctx.getCacheDir();
+            final File current = new File(cache, "libmain.current.so");
             final File orig = new File(cache, "libmain.orig.so");
             final File patched = new File(cache, "libmain.patched.so");
             final File apkCopy = new File(cache, "base.apk");
             final int uid = android.os.Process.myUid();
 
-            // 1) root hands us the game's own base.apk; the *pristine* libmain.so is taken from it.
-            //
-            // Taking the original from the file system instead is how the previous build broke: after a successful
-            // deploy the file on disk is patched, so a re-deploy would patch a patched library (DT_RELACOUNT already
-            // spent) and any backup made at that moment would contain the patched file too - a poisoned backup that
-            // also breaks "restore original". base.apk is the only trustworthy source, and it also heals an already
-            // poisoned backup on the device.
+            // 1) root collects the facts: the lib dir, the file the game actually loads, and every APK of the package
             final String prep = String.join("\n",
                     "set -e",
                     "PKG=" + PKG,
                     "APK=$(pm path $PKG | head -n 1 | sed 's/^package://' | tr -d '\\r')",
                     "DIR=\"${APK%/base.apk}/lib/arm64\"",
-                    "[ -f \"$DIR/libmain.so\" ] || { echo 'ERR: нет libmain.so'; exit 1; }",
+                    "[ -f \"$DIR/libmain.so\" ] || { echo 'ERR: нет libmain.so в lib dir'; exit 1; }",
                     "mkdir -p " + BACKUP,
+                    "cp -f \"$DIR/libmain.so\" '" + current.getAbsolutePath() + "'",
+                    "chmod 644 '" + current.getAbsolutePath() + "'",
+                    "chown " + uid + ":" + uid + " '" + current.getAbsolutePath() + "'",
                     "echo \"DIR=$DIR\"",
-                    "echo \"APK=$APK\"",
-                    "echo \"SIZE_APK=$(stat -c %s \"$APK\")\"",
-                    "echo \"UNITY_SIZE=$(stat -c %s \"$DIR/libunity.so\" 2>/dev/null || echo 0)\"");
+                    "echo \"UNITY_SIZE=$(stat -c %s \"$DIR/libunity.so\" 2>/dev/null || echo 0)\"",
+                    "pm path $PKG | sed 's/^package:/APK=/'");
             final String prepOut = runRoot(prep);
             log.append(prepOut).append('\n');
             String dir = null;
+            final List<String> apks = new ArrayList<>();
             for (String line : prepOut.split("\n")) {
-                if (line.startsWith("DIR=")) dir = line.substring(4).trim();
+                final String t = line.trim();
+                if (t.startsWith("DIR=")) dir = t.substring(4);
+                else if (t.startsWith("APK=")) apks.add(t.substring(4));
             }
-            if (dir == null) {
+            if (dir == null || !current.isFile()) {
                 res.ok = false;
-                res.log = log.append("не удалось найти lib dir игры (root?)").toString();
+                res.log = log.append("не удалось прочитать lib dir игры (root?)").toString();
                 return res;
             }
 
-            // 2) pull libmain.so straight out of base.apk (no unzip binary on the device, no 1 GB copy when the app
-            //    may open its own APK - it usually can, base.apk is world readable; the root copy is only a fallback)
-            String apkPath = null;
-            for (String line : prepOut.split("\n")) {
-                if (line.startsWith("APK=")) apkPath = line.substring(4).trim();
+            // 2) which file is the truth?
+            //
+            // The library the game loads lives in the lib dir, but the pristine copy of *that* library can sit in any
+            // APK of the package (base.apk and the ABI split both carry a libmain.so, and they are not always the same
+            // file - on this device base.apk's copy has a PT_NOTE and a different phdr table than the loaded one).
+            // So: every candidate is patched and compared with the file on disk; the one whose patched image matches
+            // the device (outside the bytes we deliberately change) is the library that is actually loaded.
+            final byte[] currentBytes = readAll(current);
+            final List<byte[]> candidates = new ArrayList<>();
+            for (String apkPath : apks) {
+                try {
+                    candidates.addAll(extractAll(new File(apkPath), cache, apkCopy, uid, log));
+                } catch (IOException e) {
+                    log.append("APK ").append(apkPath).append(": ").append(e.getMessage()).append('\n');
+                }
             }
-            byte[] origBytes;
-            try {
-                if (apkPath == null) throw new IOException("путь к base.apk не получен");
-                origBytes = extractOriginal(new File(apkPath), orig);
-            } catch (IOException direct) {
-                log.append("base.apk напрямую не читается (").append(direct.getMessage()).append("), копирую через root\n");
-                runRoot(String.join("\n",
-                        "set -e",
-                        "cp -f '" + (apkPath == null ? "" : apkPath) + "' '" + apkCopy.getAbsolutePath() + "'",
-                        "chmod 644 '" + apkCopy.getAbsolutePath() + "'",
-                        "chown " + uid + ":" + uid + " '" + apkCopy.getAbsolutePath() + "'"));
-                origBytes = extractOriginal(apkCopy, orig);
-                runRoot("rm -f '" + apkCopy.getAbsolutePath() + "'");
+            log.append("файл игры: ").append(currentBytes.length).append(" байт, ")
+               .append(ElfPatcher.alreadyPatched(currentBytes) ? "уже пропатчен" : "оригинал").append(", кандидатов из APK: ")
+               .append(candidates.size()).append('\n');
+
+            final byte[] source = chooseSource(currentBytes, candidates, payloadName, log);
+            ElfPatcher.Result pr = null;
+            if (source != null) {
+                // 3) patch; the patcher picks whichever injection strategy this library supports
+                try (OutputStream os = new FileOutputStream(orig)) {
+                    os.write(source);
+                }
+                try {
+                    pr = ElfPatcher.patch(source, payloadName, "auto");
+                } catch (IOException e) {
+                    log.append("патч не удался: ").append(e.getMessage()).append('\n')
+                       .append("--- разбор оригинала ---\n").append(ElfPatcher.describe(source)).append('\n');
+                }
             }
-            log.append("оригинал из base.apk: ").append(origBytes.length).append(" байт, sha256 ")
-               .append(sha256(origBytes), 0, 16).append("...\n");
-
-            // 3) refresh the on-device backup with that pristine copy, so restore is always correct
-            final String refreshBackup = String.join("\n",
-                    "set -e",
-                    "cp -f '" + orig.getAbsolutePath() + "' " + BACKUP + "/libmain.so.orig",
-                    "chmod 600 " + BACKUP + "/libmain.so.orig",
-                    "echo \"backup sha256: $(sha256sum " + BACKUP + "/libmain.so.orig | cut -d' ' -f1)\"");
-            log.append(runRoot(refreshBackup)).append('\n');
-
-            // 4) patch in-process; the patcher picks whichever injection strategy this libmain.so supports
-            final byte[] src = origBytes;
-            ElfPatcher.Result pr;
-            try {
-                pr = ElfPatcher.patch(src, payloadName, "auto");
-            } catch (IOException e) {
-                // nothing was written: on failure the patcher never produces a partial file
-                res.ok = false;
-                res.log = log.append("патч не удался: ").append(e.getMessage()).append('\n')
-                        .append("--- разбор файла (пришли скриншот, если снова не выйдет) ---\n")
-                        .append(ElfPatcher.describe(src)).append('\n')
-                        .append("оригинал взят из base.apk, поэтому файл точно не пропатчен — дело в структуре самой\n")
-                        .append("библиотеки; кнопка «Сохранить libmain.so на карту» выложит текущий файл игры").toString();
-                return res;
+            if (pr == null) {
+                // No usable original: the file is patched and no APK carries this exact library. Re-point the stub that
+                // is already inside it at the new payload instead of giving up - the backup is left untouched, because
+                // guessing it would turn "restore original" into a way to install the wrong library.
+                try {
+                    pr = ElfPatcher.repatchInPlace(currentBytes, payloadName);
+                    log.append("оригинал не найден, переиспользую уже стоящий стаб\n");
+                } catch (IOException e) {
+                    res.ok = false;
+                    res.log = log.append("патч не удался: ").append(e.getMessage()).append('\n')
+                            .append(ElfPatcher.describe(currentBytes)).toString();
+                    return res;
+                }
             }
             try (OutputStream os = new FileOutputStream(patched)) {
                 os.write(pr.data);
             }
             log.append("патч: ").append(pr.detail).append('\n');
 
-            // 5) install: temp file + mv, never a partially written libmain.so
+            // 4) refresh the on-device backup with the pristine bytes, so restore is always correct
+            if (source != null) {
+                log.append(runRoot(String.join("\n",
+                        "cp -f '" + orig.getAbsolutePath() + "' " + BACKUP + "/libmain.so.orig",
+                        "chmod 600 " + BACKUP + "/libmain.so.orig",
+                        "echo \"backup sha256: $(sha256sum " + BACKUP + "/libmain.so.orig | cut -d' ' -f1)\""))).append('\n');
+            } else {
+                log.append("бэкап не тронут: оригинал этого файла найти не удалось\n");
+            }
+
+            // 5) install: temp file + mv, never a partially written libmain.so. No && chains: this script runs with
+            //    set -e, and a failing test there aborted the whole install without a word (that is exactly what
+            //    happened on the device: "установка не подтверждена" and no device hashes in the log).
             final String install = String.join("\n",
                     "set -e",
                     "DIR='" + dir + "'",
                     "am force-stop " + PKG,
                     "sleep 1",
-                    // a payload from an earlier deploy has a different random name; remove it so only one stays
-                    "OLD=$(cat " + BACKUP + "/payload.name 2>/dev/null)",
-                    "[ -n \"$OLD\" ] && [ \"$OLD\" != \"" + payloadName + "\" ] && rm -f \"$DIR/$OLD\"",
+                    "OLD=$(cat " + BACKUP + "/payload.name 2>/dev/null || true)",
+                    "if [ -n \"$OLD\" ] && [ \"$OLD\" != \"" + payloadName + "\" ]; then rm -f \"$DIR/$OLD\"; fi",
                     "cp -f '" + patched.getAbsolutePath() + "' \"$DIR/.lm.new\"",
                     "cp -f '" + payload.getAbsolutePath() + "' \"$DIR/.pl.new\"",
                     "chmod 755 \"$DIR/.lm.new\" \"$DIR/.pl.new\"",
@@ -230,13 +221,13 @@ final class Deployer {
                     "mv -f \"$DIR/.lm.new\" \"$DIR/libmain.so\"",
                     "sync",
                     "echo '" + payloadName + "' > " + BACKUP + "/payload.name",
-                    "rm -f '" + orig.getAbsolutePath() + "' '" + patched.getAbsolutePath() + "' '" + apkCopy.getAbsolutePath() + "'",
+                    "rm -f '" + orig.getAbsolutePath() + "' '" + patched.getAbsolutePath() + "' '" + current.getAbsolutePath() + "'",
                     "echo '== device hashes'",
                     "sha256sum \"$DIR/libmain.so\" \"$DIR/" + payloadName + "\"");
             final String instOut = runRoot(install);
             log.append(instOut).append('\n');
 
-            // 4) verify the hashes the device reports against what we computed
+            // 6) verify the hashes the device reports against what we computed
             final String wantMain = sha256(pr.data);
             final String wantPayload = sha256(readAll(payload));
             final boolean hashesOk = instOut.contains(wantMain) && instOut.contains(wantPayload);
@@ -264,9 +255,70 @@ final class Deployer {
     }
 
     /**
-     * Puts the original libmain.so and the payload back / removes them. With forceStop=false the game keeps running:
-     * the rename does not disturb the already mapped files, the on-disk state becomes pristine.
+     * Picks the pristine library that corresponds to what the device currently has: the file itself when it is not
+     * patched, otherwise the APK candidate whose patched image reproduces the device file outside the patch sites.
      */
+    static byte[] chooseSource(byte[] current, List<byte[]> candidates, String payloadName, StringBuilder log) {
+        if (!ElfPatcher.alreadyPatched(current)) {
+            log.append("источник: файл игры (не пропатчен)\n");
+            return current;
+        }
+        for (byte[] cand : candidates) {
+            if (ElfPatcher.alreadyPatched(cand)) continue;
+            try {
+                final ElfPatcher.Result trial = ElfPatcher.patch(cand, payloadName, "auto");
+                if (trial.matchesPatched(current)) {
+                    log.append("источник: копия из APK (").append(cand.length).append(" байт, стратегия ")
+                       .append(trial.strategy).append(") совпала с файлом на диске\n");
+                    return cand;
+                }
+            } catch (IOException ignored) {
+                // this candidate cannot be patched at all - it is not our library
+            }
+        }
+        return null;
+    }
+
+    /** Every libmain.so inside one APK (base.apk usually has one) - read directly, root copy only as a fallback. */
+    static List<byte[]> extractAll(File apk, File cache, File apkCopy, int uid, StringBuilder log)
+            throws IOException {
+        final List<byte[]> out = new ArrayList<>();
+        try {
+            collectLibmain(apk, out);
+            return out;
+        } catch (IOException direct) {
+            log.append("APK ").append(apk.getName()).append(" напрямую не читается (").append(direct.getMessage())
+               .append("), копирую через root\n");
+            runRoot(String.join("\n",
+                    "cp -f '" + apk.getAbsolutePath() + "' '" + apkCopy.getAbsolutePath() + "'",
+                    "chmod 644 '" + apkCopy.getAbsolutePath() + "'",
+                    "chown " + uid + ":" + uid + " '" + apkCopy.getAbsolutePath() + "'"));
+            try {
+                collectLibmain(apkCopy, out);
+            } finally {
+                runRoot("rm -f '" + apkCopy.getAbsolutePath() + "'");
+            }
+            return out;
+        }
+    }
+
+    private static void collectLibmain(File apk, List<byte[]> out) throws IOException {
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
+            final java.util.Enumeration<? extends java.util.zip.ZipEntry> e = zip.entries();
+            while (e.hasMoreElements()) {
+                final java.util.zip.ZipEntry z = e.nextElement();
+                final String n = z.getName();
+                if (!n.startsWith("lib/") || !n.endsWith("/libmain.so")) continue;
+                try (InputStream in = zip.getInputStream(z)) {
+                    final byte[] data = readAll(in, (int) Math.max(1, z.getSize()));
+                    if (data.length > 64 && data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') {
+                        out.add(data);
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Restores the stock libmain.so and deletes the payload from disk. The game keeps both libraries mapped, so the mod
      * stays alive - but the files are pristine again.

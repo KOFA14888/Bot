@@ -320,11 +320,21 @@ void bootstrap() {
         return;
     }
     LOGI("libunity base=%p extent=0x%llx path=%s", reinterpret_cast<void*>(g_base), (unsigned long long)extent, path.c_str());
-    if (extent != off::kLibUnityExtent) {
-        LOGE("build mismatch: libunity extent 0x%llx != expected 0x%llx (Standoff 2 1.2.0 only)", (unsigned long long)extent,
-             (unsigned long long)off::kLibUnityExtent);
+    // Version gate: pick the profile that matches this build. Without a match the offsets belong to another version and
+    // using them would call random addresses, so the mod refuses to hook instead of crashing the game.
+    const uint64_t unity_size = game::file_size_of(path);
+    const off::Profile* prof = off::resolve(extent, unity_size);
+    if (!prof) {
+        LOGE("неизвестная сборка: libunity extent=0x%llx size=%llu — известен только «%s»; профиль нужно добавить в "
+             "offsets.h (см. HANDOFF.md, раздел про версии)",
+             (unsigned long long)extent, (unsigned long long)unity_size, off::kStandoff2_1_2_0.label);
+        game::set_build_status("неизвестная сборка — профиль не найден");
         return;
     }
+    off::g_active = prof;
+    LOGI("сборка распознана: %s (extent=0x%llx size=%llu)", prof->label, (unsigned long long)extent,
+         (unsigned long long)unity_size);
+    game::set_build_status(prof->label);
 
     // Prologue checks for the functions we hook (and the critical data sources).
     static const uint8_t kProNdem[8] = {0x08, 0xA4, 0x40, 0x39, 0x48, 0x00, 0x00, 0x34};
@@ -336,13 +346,13 @@ void bootstrap() {
     static const uint8_t kProTryResolve[8] = {0xFE, 0x0F, 0x1C, 0xF8, 0xF8, 0x5F, 0x01, 0xA9};
     static const uint8_t kProRaycast[8] = {0xEE, 0x0F, 0x1A, 0xFC, 0xED, 0x33, 0x01, 0x6D};
     static const uint8_t kProW2s[8] = {0x41, 0x00, 0x80, 0x52, 0x52, 0xAC, 0xFF, 0x17};
-    const bool ok_ndem = bytes_match(off::kLnxNdem, kProNdem, 8);
-    const bool ok_xxsp = bytes_match(off::kLnxXxsp, kProXxsp, 8);
-    const bool ok_inject = bytes_match(off::kInjectEvent, kProInject, 8);
+    const bool ok_ndem = bytes_match(off::cur().kLnxNdem, kProNdem, 8);
+    const bool ok_xxsp = bytes_match(off::cur().kLnxXxsp, kProXxsp, 8);
+    const bool ok_inject = bytes_match(off::cur().kInjectEvent, kProInject, 8);
     LOGI("prologues: ndem=%d xxsp=%d inject=%d wxad=%d cjng=%d zxxm=%d tryResolve=%d raycast=%d w2s=%d", int(ok_ndem), int(ok_xxsp),
-         int(ok_inject), int(bytes_match(off::kCxwWxad, kProWxad, 8)), int(bytes_match(off::kXvbCjng, kProCjng, 8)),
-         int(bytes_match(off::kUnfZxxm, kProZxxm, 8)), int(bytes_match(off::kContainerTryResolve, kProTryResolve, 8)),
-         int(bytes_match(off::kPhysicsRaycast, kProRaycast, 8)), int(bytes_match(off::kCameraWorldToScreen, kProW2s, 8)));
+         int(ok_inject), int(bytes_match(off::cur().kCxwWxad, kProWxad, 8)), int(bytes_match(off::cur().kXvbCjng, kProCjng, 8)),
+         int(bytes_match(off::cur().kUnfZxxm, kProZxxm, 8)), int(bytes_match(off::cur().kContainerTryResolve, kProTryResolve, 8)),
+         int(bytes_match(off::cur().kPhysicsRaycast, kProRaycast, 8)), int(bytes_match(off::cur().kCameraWorldToScreen, kProW2s, 8)));
     if (!ok_ndem || !ok_xxsp || !ok_inject) {
         LOGE("prologue mismatch for hooked functions: wrong game build, not hooking");
         return;
@@ -376,9 +386,9 @@ void bootstrap() {
     void* egl = dlopen("libEGL.so", RTLD_NOW);
     void* swap = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
     g_h_swap = swap ? shadowhook_hook_func_addr(swap, reinterpret_cast<void*>(hk_swap), reinterpret_cast<void**>(&orig_swap)) : nullptr;
-    g_h_inject = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kInjectEvent), reinterpret_cast<void*>(hk_inject),
+    g_h_inject = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::cur().kInjectEvent), reinterpret_cast<void*>(hk_inject),
                                           reinterpret_cast<void**>(&orig_inject));
-    g_h_ndem = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kLnxNdem), reinterpret_cast<void*>(hk_ndem),
+    g_h_ndem = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::cur().kLnxNdem), reinterpret_cast<void*>(hk_ndem),
                                         reinterpret_cast<void**>(&orig_ndem));
     LOGI("hooks: eglSwapBuffers=%p nativeInjectEvent=%p lnx.ndem=%p", g_h_swap, g_h_inject, g_h_ndem);
     if (!g_h_swap || !g_h_inject || !g_h_ndem) {

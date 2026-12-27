@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -95,15 +96,15 @@ struct Span {
     int64_t len;
 };
 
-Vec3 call_wxad(void* cxw) { return reinterpret_cast<Vec3 (*)(void*, const void*)>(g_base + off::kCxwWxad)(cxw, nullptr); }
-Quat call_kwts(void* cxw) { return reinterpret_cast<Quat (*)(void*, const void*)>(g_base + off::kCxwKwts)(cxw, nullptr); }
-Span call_cjng(void* xvb) { return reinterpret_cast<Span (*)(void*, const void*)>(g_base + off::kXvbCjng)(xvb, nullptr); }
-Vec3 call_w2s(void* cam, Vec3 p) { return reinterpret_cast<Vec3 (*)(void*, Vec3, const void*)>(g_base + off::kCameraWorldToScreen)(cam, p, nullptr); }
-int call_pixel_w(void* cam) { return reinterpret_cast<int (*)(void*, const void*)>(g_base + off::kCameraPixelWidth)(cam, nullptr); }
-int call_pixel_h(void* cam) { return reinterpret_cast<int (*)(void*, const void*)>(g_base + off::kCameraPixelHeight)(cam, nullptr); }
-Vec3 call_tr_pos(void* tr) { return reinterpret_cast<Vec3 (*)(void*, const void*)>(g_base + off::kTransformGetPosition)(tr, nullptr); }
+Vec3 call_wxad(void* cxw) { return reinterpret_cast<Vec3 (*)(void*, const void*)>(g_base + off::cur().kCxwWxad)(cxw, nullptr); }
+Quat call_kwts(void* cxw) { return reinterpret_cast<Quat (*)(void*, const void*)>(g_base + off::cur().kCxwKwts)(cxw, nullptr); }
+Span call_cjng(void* xvb) { return reinterpret_cast<Span (*)(void*, const void*)>(g_base + off::cur().kXvbCjng)(xvb, nullptr); }
+Vec3 call_w2s(void* cam, Vec3 p) { return reinterpret_cast<Vec3 (*)(void*, Vec3, const void*)>(g_base + off::cur().kCameraWorldToScreen)(cam, p, nullptr); }
+int call_pixel_w(void* cam) { return reinterpret_cast<int (*)(void*, const void*)>(g_base + off::cur().kCameraPixelWidth)(cam, nullptr); }
+int call_pixel_h(void* cam) { return reinterpret_cast<int (*)(void*, const void*)>(g_base + off::cur().kCameraPixelHeight)(cam, nullptr); }
+Vec3 call_tr_pos(void* tr) { return reinterpret_cast<Vec3 (*)(void*, const void*)>(g_base + off::cur().kTransformGetPosition)(tr, nullptr); }
 bool call_raycast(Vec3 o, Vec3 d, float maxd, int mask) {
-    return reinterpret_cast<bool (*)(Vec3, Vec3, float, int, const void*)>(g_base + off::kPhysicsRaycast)(o, d, maxd, mask, nullptr);
+    return reinterpret_cast<bool (*)(Vec3, Vec3, float, int, const void*)>(g_base + off::cur().kPhysicsRaycast)(o, d, maxd, mask, nullptr);
 }
 
 uint64_t g_last_tick_ns = 0;
@@ -132,7 +133,7 @@ void* scan_local_player() {
         LOGI("local scan: HpComponent klass=%p typeObj=%p", k, g_hpcomp_type);
     }
     if (!g_hpcomp_type) return nullptr;
-    auto find_fn = reinterpret_cast<void* (*)(void*, bool, const void*)>(g_base + off::kFindObjectsOfType);
+    auto find_fn = reinterpret_cast<void* (*)(void*, bool, const void*)>(g_base + off::cur().kFindObjectsOfType);
     void* arr = find_fn(g_hpcomp_type, true, nullptr);
     if (!arr) return nullptr;
     int n = 0;
@@ -183,7 +184,7 @@ void* find_unf() {
         g_resolve_status = "типы не найдены (VContainer/unf)";
         return nullptr;
     }
-    auto find_fn = reinterpret_cast<void* (*)(void*, bool, const void*)>(g_base + off::kFindObjectsOfType);
+    auto find_fn = reinterpret_cast<void* (*)(void*, bool, const void*)>(g_base + off::cur().kFindObjectsOfType);
     void* arr = find_fn(g_lifetime_scope_type, false, nullptr);
     if (!arr) {
         g_resolve_status = "LifetimeScope не найден в сцене";
@@ -194,7 +195,7 @@ void* find_unf() {
         g_resolve_status = "нет LifetimeScope";
         return nullptr;
     }
-    auto try_resolve = reinterpret_cast<bool (*)(void*, void*, void**, const void*)>(g_base + off::kContainerTryResolve);
+    auto try_resolve = reinterpret_cast<bool (*)(void*, void*, void**, const void*)>(g_base + off::cur().kContainerTryResolve);
     int containers = 0;
     for (int i = 0; i < n; ++i) {
         uint64_t scope = 0;
@@ -243,7 +244,7 @@ void try_autobuy(uint64_t now, bool alive) {
         if (!raw) break;
         struct WId { uint8_t raw; };
         struct NByte { uint8_t has; uint8_t val; };
-        auto buy_fn = reinterpret_cast<void* (*)(void*, WId, NByte, const void*)>(g_base + off::kUnfZxxm);
+        auto buy_fn = reinterpret_cast<void* (*)(void*, WId, NByte, const void*)>(g_base + off::cur().kUnfZxxm);
         buy_fn(g_unf, WId{raw}, NByte{0, 0}, nullptr);
         ++g_stats.autobuy_calls;
         static uint32_t logged = 0;
@@ -278,6 +279,24 @@ uint8_t resolve_weapon_raw(int idx) {
 }
 
 }  // namespace
+
+namespace {
+std::string& build_status_storage() {
+    static std::string s = "не определена";
+    return s;
+}
+}  // namespace
+
+uint64_t file_size_of(const std::string& path) {
+    if (path.empty()) return 0;
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return 0;
+    return static_cast<uint64_t>(st.st_size);
+}
+
+void set_build_status(const char* text) { build_status_storage() = text ? text : "не определена"; }
+
+const std::string& build_status() { return build_status_storage(); }
 
 uint64_t now_ms() { return mono_ns() / 1000000ull; }
 
@@ -734,7 +753,7 @@ void on_tick(void* lnx) {
     }
 
     // camera
-    auto get_main = reinterpret_cast<void* (*)(const void*)>(g_base + off::kCameraGetMain);
+    auto get_main = reinterpret_cast<void* (*)(const void*)>(g_base + off::cur().kCameraGetMain);
     void* cam = get_main(nullptr);
     int sw = 0, sh = 0;
     if (cam) {
@@ -1029,7 +1048,7 @@ bool apply_aim_angles(void* lnx) {
 
 void apply_raw_aim(void* lnx) {
     if (!g_base || !lnx) return;
-    reinterpret_cast<void (*)(void*, const void*)>(g_base + off::kLnxXxsp)(lnx, nullptr);
+    reinterpret_cast<void (*)(void*, const void*)>(g_base + off::cur().kLnxXxsp)(lnx, nullptr);
 }
 
 }  // namespace game

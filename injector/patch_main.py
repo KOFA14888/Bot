@@ -261,6 +261,47 @@ def already_patched(data: bytes) -> bool:
     return False
 
 
+def repatch_in_place(data: bytes, lib_name: str) -> tuple:
+    """Re-points an already patched library at a new payload name, without touching its structure.
+
+    The stub segment from an earlier deploy stays where it is; only its `adr` string is rewritten (the segment is
+    extended at the end of the file when the new name does not fit). Used when the device file is patched and the
+    pristine library cannot be found in any APK - otherwise the only way forward would be a reinstall.
+    """
+    d = bytearray(data)
+    _, _, _, phdrs = parse_elf(d)
+    tags = dyn_tags(dynamic_entries(d, phdrs)[1])
+    init = tags.get(DT_INIT, 0)
+    assert init, "файл не пропатчен (нет DT_INIT)"
+    seg = next((p for p in phdrs if p["type"] == PT_LOAD and p["va"] == init and p["fs"] <= 0x400), None)
+    assert seg is not None, "DT_INIT указывает не на наш стаб"
+    str_va = None
+    for i in range(seg["fs"] // 4):
+        w, = struct.unpack_from("<I", d, seg["off"] + i * 4)
+        if (w & 0x9F000000) != 0x10000000:
+            continue
+        imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        target = seg["va"] + i * 4 + imm
+        if seg["va"] <= target < seg["va"] + seg["fs"]:
+            str_va = target
+            break
+    assert str_va is not None, "в стабе нет adr на имя библиотеки"
+    str_off = seg["off"] + (str_va - seg["va"])
+    name = lib_name.encode() + b"\x00"
+    need_end = str_off + len(name)
+    if need_end <= seg["off"] + seg["fs"]:
+        d[str_off:seg["off"] + seg["fs"]] = b"\x00" * (seg["off"] + seg["fs"] - str_off)
+    else:
+        assert seg["off"] + seg["fs"] == len(d), "стаб не в конце файла, расширить сегмент нельзя"
+        d.extend(b"\x00" * (need_end - len(d)))
+    d[str_off:need_end] = name
+    new_size = need_end - seg["off"]
+    struct.pack_into("<QQ", d, seg["hdr"] + 32, new_size, new_size)   # p_filesz, p_memsz
+    return bytes(d), dict(strategy="repatch", va=seg["va"], off=seg["off"], size=new_size, str_off=str_off)
+
+
 def patch_bytes(data: bytes, lib_name: str, strategy: str = "auto") -> tuple:
     """Returns (patched_bytes, info). Raises when no strategy fits; the input is never modified."""
     assert not already_patched(data), (
@@ -303,6 +344,8 @@ def main() -> int:
     ap.add_argument("src", nargs="?", type=pathlib.Path, default=DEFAULT_SRC, help="оригинальный libmain.so")
     ap.add_argument("dst", nargs="?", type=pathlib.Path, default=DEFAULT_OUT, help="куда записать патченный файл")
     ap.add_argument("--lib-name", default=DEFAULT_LIB, help="имя payload-библиотеки, которую грузит загрузчик")
+    ap.add_argument("--repatch", action="store_true",
+                    help="файл уже пропатчен: переписать имя payload в существующем стабе")
     ap.add_argument("--strategy", default="auto", choices=("auto",) + STRATEGIES,
                     help="auto = первая подходящая; можно заставить конкретную")
     a = ap.parse_args()
@@ -312,6 +355,13 @@ def main() -> int:
         print("  положи оригинальный libmain.so (вытащи из base.apk игры) или укажи путь первым аргументом")
         return 2
     try:
+        if a.repatch:
+            data, info = repatch_in_place(pathlib.Path(a.src).read_bytes(), lib_name)
+            a.dst.parent.mkdir(parents=True, exist_ok=True)
+            a.dst.write_bytes(data)
+            print(f"repatch {a.src} -> {a.dst}")
+            print(f"  стаб va={info['va']:#x} off={info['off']:#x}, новый размер сегмента {info['size']}, имя {lib_name}")
+            return 0
         patch(a.src, a.dst, lib_name, a.strategy)
     except AssertionError as e:
         print(f"не удалось: {e}")

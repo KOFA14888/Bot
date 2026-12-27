@@ -165,6 +165,14 @@ jobs:
           cmp /tmp/java_ehframe.so /tmp/py_ehframe.so
           python injector/verify_stub.py /tmp/java_ehframe.so libjavatest2.so
 
+          # device fallback: the library on disk is already patched and no APK carries its original, so the stub that is
+          # already inside it is re-pointed at the new payload name (this also exercises extending the segment)
+          echo "== case 3: re-patch an already patched library"
+          java -cp build/selftest com.loader.tool.SelfTest /tmp/java_ehframe.so /tmp/java_repatch.so librepatch99.so repatch
+          python injector/patch_main.py /tmp/java_ehframe.so /tmp/py_repatch.so --lib-name librepatch99.so --repatch
+          cmp /tmp/java_repatch.so /tmp/py_repatch.so
+          python injector/verify_stub.py /tmp/java_repatch.so librepatch99.so
+
       - uses: actions/upload-artifact@v4
         with:
           name: apk

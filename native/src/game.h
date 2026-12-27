@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "structs.h"
@@ -103,6 +104,12 @@ bool snapshot_copy(Snapshot& out);
 const Stats& stats();
 void reset();
 uint64_t now_ms();
+
+// Size of a file the game has mapped (0 when it cannot be stat'ed). Used to identify the libunity.so build.
+uint64_t file_size_of(const std::string& path);
+// Human readable build identity ("Standoff 2 1.2.0 ..." or "неизвестная сборка"), shown in the menu and the log.
+void set_build_status(const char* text);
+const std::string& build_status();
 
 // Auto-buy items
 int buy_item_count();

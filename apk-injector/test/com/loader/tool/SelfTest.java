@@ -27,7 +27,9 @@ public final class SelfTest {
         final byte[] src = Files.readAllBytes(Paths.get(args[0]));
         final String strategy = args.length > 3 ? args[3] : "auto";
         try {
-            final ElfPatcher.Result r = ElfPatcher.patch(src, args[2], strategy);
+            final ElfPatcher.Result r = "repatch".equals(strategy)
+                    ? ElfPatcher.repatchInPlace(src, args[2])
+                    : ElfPatcher.patch(src, args[2], strategy);
             try (OutputStream os = new FileOutputStream(args[1])) {
                 os.write(r.data);
             }
