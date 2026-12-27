@@ -2,7 +2,10 @@
 """Checks a patched libmain.so before it goes anywhere near a device.
 
 Validation only - it does not modify the file. Everything it prints comes out of the ELF itself, so a green run means the
-loader stub is placed, reachable and wired to the payload name, not that it works at runtime.
+loader wiring is placed, reachable and points at the payload name - not that it works at runtime.
+
+What it checks: DT_INIT points at a PT_LOAD whose `adr` loads the payload name and whose `bl` goes to the PLT entry of
+dlopen, the segment is 16K-aligned and does not overlap anything, and no PT_NOTE was left dangling.
 
   python injector/verify_stub.py dist/libmain.so libstandoff.so
 
@@ -13,7 +16,7 @@ import struct
 import sys
 
 PT_LOAD, PT_DYNAMIC, PT_NOTE = 1, 2, 4
-DT_NULL, DT_INIT = 0, 12
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ, DT_INIT = 0, 1, 5, 10, 12
 EM_AARCH64 = 183
 
 
@@ -66,12 +69,28 @@ def check(path: pathlib.Path, lib_name: str) -> int:
     elf = Elf(path.read_bytes())
     problems = []
 
+    tags = {}
+    for t, v in elf.dynamic():
+        tags.setdefault(t, v)
+    needed_names = []
+    if DT_STRTAB in tags and DT_STRSZ in tags:
+        strtab = elf.file_off(tags[DT_STRTAB])
+        for t, v in elf.dynamic():
+            if t == DT_NEEDED:
+                try:
+                    needed_names.append(elf.cstr_at(tags[DT_STRTAB] + v))
+                except LookupError:
+                    needed_names.append(f"<не читается {v}>")
+
     init = [v for t, v in elf.dynamic() if t == DT_INIT]
     # the stub is the PT_LOAD that starts exactly at DT_INIT: several small PT_LOADs can exist, and picking one by size
     # alone is how a green check can turn into a crash on device
     stub = [p for p in elf.phdrs if p["type"] == PT_LOAD and init and p["va"] == init[0]]
     if not stub:
-        print("FAIL: нет PT_LOAD, начинающегося ровно с DT_INIT" if init else "FAIL: нет DT_INIT")
+        print("FAIL: нет DT_INIT, указывающего на начало PT_LOAD - файл не пропатчен" if not init
+              else "FAIL: DT_INIT не указывает на начало PT_LOAD")
+        if needed_names:
+            print(f"  зависимости сейчас: {', '.join(needed_names)}")
         return 1
     s = stub[0]
     print(f"stub PT_LOAD: va=0x{s['va']:x} off=0x{s['off']:x} size={s['filesz']} align=0x{s['align']:x}")

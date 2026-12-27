@@ -4,153 +4,142 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
- * Port of injector/patch_main.py: turns a plain libmain.so into one whose DT_INIT dlopen()s our payload.
+ * Port of injector/patch_main.py: makes a libmain.so load our payload at startup.
  *
- * <p>Same approach as the Python tool, which is the reference implementation and is covered by injector/patch_main.py
- * plus the verification done on a real arm64 ELF:
+ * <p>The device told us the first version was too optimistic: the game's own libmain.so has <b>no PT_NOTE</b>
+ * program header, so "repurpose PT_NOTE" has nothing to repurpose and the deploy failed on the phone. This class
+ * therefore tries a chain of strategies and reports which one was used:
  *
- * <ul>
- *   <li>the first PT_NOTE program header (unused at runtime) becomes a PT_LOAD(R|X) holding a 7-instruction stub;
- *   <li>DT_RELACOUNT becomes DT_INIT pointing at that stub (dropping the reloc-count hint only costs startup time);
- *   <li>the stub is {@code stp/mov/adr x0,name/movz w1,#RTLD_NOW/bl dlopen@plt/ldp/ret} followed by the payload name;
- *   <li>the new segment is placed on a fresh 16 KB-aligned vaddr above the last PT_LOAD and a 16 KB-aligned file
- *       offset at the end of the file, so it works for any libmain.so size.
- * </ul>
+ * <ol>
+ *   <li>{@code note}   - PT_NOTE becomes PT_LOAD(R|X) with a 7-instruction dlopen stub, DT_RELACOUNT becomes DT_INIT.
+ *       No runtime impact, only possible when the library keeps a note segment;</li>
+ *   <li>{@code append} - a <i>new</i> program header entry is written into free space after the phdr table and
+ *       e_phnum is bumped, so every existing phdr keeps its meaning;</li>
+ *   <li>{@code ehframe}- PT_GNU_EH_FRAME becomes the stub segment: this one library loses its fast unwind tables,
+ *       backtraces still work through frame pointers;</li>
+ *   <li>{@code relro}  - PT_GNU_RELRO becomes the stub segment: this one library loses RELRO (its .data.rel.ro stays
+ *       writable).</li>
+ * </ol>
  *
- * <p>Defensive: every structural assumption is checked and a mismatch throws instead of producing a broken library
- * that would brick the game launch.
+ * <p>The first strategy that fits wins; a strategy that does not fit is skipped with a reason. RELRO is present on
+ * every bionic library, so a normal libmain.so always finds one of these. (A DT_NEEDED-based variant was considered and
+ * dropped: it needs spare .dynstr space, which no file we could test had, and untested file surgery has no business in
+ * a path that can stop the game from launching.)
+ *
+ * <p>Every structural assumption is checked before a single byte is written, and a strategy that does not fit is
+ * abandoned with a message. The caller gets either a patched copy or an exception listing why each strategy failed -
+ * never a half-written library, which would stop the game from launching.
  */
 final class ElfPatcher {
 
     private static final long PAGE = 0x4000L;         // 16 KB: Android 15+ page size, harmless below
     private static final long VA_FLOOR = 0x10000L;    // stay clear of the linker's reserved area
     private static final int PT_LOAD = 1, PT_DYNAMIC = 2, PT_NOTE = 4;
+    private static final long PT_GNU_EH_FRAME = 0x6474E550L, PT_GNU_RELRO = 0x6474E552L;
     private static final int PF_X = 1, PF_R = 4;
-    private static final long DT_NULL = 0, DT_STRTAB = 5, DT_SYMTAB = 6, DT_PLTRELSZ = 2, DT_JMPREL = 23,
-            DT_RELACOUNT = 0x6FFFFFF9L, DT_INIT = 12;
+
+    private static final long DT_NULL = 0, DT_STRTAB = 5, DT_SYMTAB = 6, DT_PLTRELSZ = 2,
+            DT_JMPREL = 23, DT_STRSZ = 10, DT_INIT = 12, DT_SYMBOLIC = 16, DT_RELACOUNT = 0x6FFFFFF9L;
+
+    static final String[] STRATEGIES = {"note", "append", "ehframe", "relro"};
 
     private ElfPatcher() {}
 
+    /** Thrown when one strategy does not fit the file; the next one is tried. */
+    static final class Fail extends Exception {
+        Fail(String message) { super(message); }
+    }
+
     static final class Result {
         final byte[] data;
-        final long segmentVa;
-        final long segmentOff;
-        final long pltVa;
+        final String strategy;
+        final String detail;
         final String payloadName;
 
-        Result(byte[] data, long segmentVa, long segmentOff, long pltVa, String payloadName) {
+        Result(byte[] data, String strategy, String detail, String payloadName) {
             this.data = data;
-            this.segmentVa = segmentVa;
-            this.segmentOff = segmentOff;
-            this.pltVa = pltVa;
+            this.strategy = strategy;
+            this.detail = detail;
             this.payloadName = payloadName;
         }
     }
 
-    static Result patch(byte[] src, String libName) throws IOException {
-        final ByteBuffer d = ByteBuffer.wrap(src).order(ByteOrder.LITTLE_ENDIAN);
-        if (src.length < 64 || d.get(0) != 0x7F || d.get(1) != 'E' || d.get(2) != 'L' || d.get(3) != 'F') {
-            throw new IOException("не ELF");
-        }
-        if (d.get(4) != 2 || d.get(5) != 1) throw new IOException("нужен ELF64 little-endian");
-        final int machine = u16(d, 0x12);
-        if (machine != 183) throw new IOException("не AArch64 (e_machine=" + machine + ")");
-
-        final long phoff = u64(d, 0x20);
-        final int phentsize = u16(d, 0x36);
-        final int phnum = u16(d, 0x38);
-        if (phnum <= 0 || phnum > 128) throw new IOException("странное число program header'ов: " + phnum);
-
-        final List<long[]> ph = new ArrayList<>();
-        for (int i = 0; i < phnum; i++) {
-            final int base = (int) (phoff + (long) i * phentsize);
-            ph.add(new long[] {
-                u32(d, base),        // 0 type
-                u32(d, base + 4),    // 1 flags
-                u64(d, base + 8),    // 2 offset
-                u64(d, base + 16),   // 3 vaddr
-                u64(d, base + 32),   // 4 filesz
-                u64(d, base + 40),   // 5 memsz
-                base                 // 6 header position
-            });
-        }
-
-        int noteIdx = -1;
-        int dynIdx = -1;
-        long loadEnd = 0;
-        for (int i = 0; i < ph.size(); i++) {
-            final long[] p = ph.get(i);
-            if (p[0] == PT_LOAD) loadEnd = Math.max(loadEnd, p[3] + p[5]);
-            if (p[0] == PT_NOTE && noteIdx < 0) noteIdx = i;
-            if (p[0] == PT_DYNAMIC) dynIdx = i;
-        }
-        if (noteIdx < 0) throw new IOException("нет PT_NOTE: патчить некуда");
-        if (dynIdx < 0) throw new IOException("нет PT_DYNAMIC");
-
-        // ---- dynamic tags ----
-        final long[] dynOff = {ph.get(dynIdx)[2], ph.get(dynIdx)[4]};
-        long symtabVa = -1, strtabVa = -1, jmprelVa = -1, pltrelsz = -1, relacountPos = -1;
-        long relacountValue = -1;
-        for (long k = 0; k + 16 <= dynOff[1]; k += 16) {
-            final long tag = d.getLong((int) (dynOff[0] + k));
-            final long val = d.getLong((int) (dynOff[0] + k + 8));
-            if (tag == DT_NULL) break;
-            if (tag == DT_SYMTAB) symtabVa = val;
-            else if (tag == DT_STRTAB) strtabVa = val;
-            else if (tag == DT_JMPREL) jmprelVa = val;
-            else if (tag == DT_PLTRELSZ) pltrelsz = val;
-            else if (tag == DT_RELACOUNT) { relacountPos = dynOff[0] + k; relacountValue = val; }
-        }
-        if (symtabVa < 0 || strtabVa < 0 || jmprelVa < 0 || pltrelsz <= 0) {
-            throw new IOException("в .dynamic нет symtab/strtab/jmprel");
-        }
-        if (relacountPos < 0) throw new IOException("нет DT_RELACOUNT: некуда поставить DT_INIT");
-
-        final int symtabOff = (int) v2o(ph, symtabVa);
-        final int strtabOff = (int) v2o(ph, strtabVa);
-        final int jmprelOff = (int) v2o(ph, jmprelVa);
-
-        // ---- find the .rela.plt slot for dlopen ----
-        long dlopenSlot = -1;
-        final int relCount = (int) (pltrelsz / 24);
-        for (int i = 0; i < relCount; i++) {
-            final int rel = jmprelOff + i * 24;
-            final long rOffset = u64(d, rel);
-            final long rInfo = u64(d, rel + 8);
-            final long symIdx = rInfo >>> 32;
-            final int stName = (int) u32(d, (int) (symtabOff + symIdx * 24));
-            final String name = cstr(d, (int) (strtabOff + stName));
-            if ("dlopen".equals(name)) {
-                dlopenSlot = rOffset;
-                break;
+    /**
+     * @param src      original libmain.so
+     * @param libName  payload file name the loader should pick up
+     * @param strategy "auto" or one of {@link #STRATEGIES}
+     */
+    static Result patch(byte[] src, String libName, String strategy) throws IOException {
+        final String[] order = "auto".equals(strategy) ? STRATEGIES : new String[] {strategy};
+        final List<String> errors = new ArrayList<>();
+        for (String kind : order) {
+            try {
+                return attempt(src, libName, kind);
+            } catch (Fail e) {
+                errors.add(kind + ": " + e.getMessage());
             }
         }
-        if (dlopenSlot < 0) throw new IOException("libmain.so не импортирует dlopen");
+        final StringBuilder sb = new StringBuilder("ни одна стратегия не подошла:\n");
+        for (String e : errors) sb.append("  ").append(e).append('\n');
+        throw new IOException(sb.toString().trim());
+    }
 
-        // ---- find the PLT entry that jumps through that slot (works without section headers) ----
+    private static Result attempt(byte[] src, String libName, String kind) throws Fail, IOException {
+        final ByteBuffer d = le(src);
+        final int phoff = (int) u64(d, 0x20);
+        final int phentsize = u16(d, 0x36);
+        final int phnum = u16(d, 0x38);
+        if (phnum <= 0 || phnum > 128) throw new Fail("странное число program header'ов: " + phnum);
+        final List<long[]> ph = readPhdrs(d, phoff, phentsize, phnum);
+        final int dynIdx = indexOf(ph, PT_DYNAMIC);
+        if (dynIdx < 0) throw new Fail("нет PT_DYNAMIC");
+
+        // ---- pick the program header this strategy spends ----
+        final long[] slot;
+        final boolean append = "append".equals(kind);
+        if (append) {
+            final int gap = firstUsedOffset(d, ph, phoff + phnum * phentsize);
+            if (gap - (phoff + phnum * phentsize) < phentsize) {
+                throw new Fail("после таблицы phdr свободно " + (gap - (phoff + phnum * phentsize))
+                        + " байт, нужно " + phentsize);
+            }
+            slot = new long[] {0, 0, 0, 0, 0, 0, phoff + phnum * phentsize};
+        } else {
+            final long type = "note".equals(kind) ? PT_NOTE : "ehframe".equals(kind) ? PT_GNU_EH_FRAME : PT_GNU_RELRO;
+            final int idx = indexOf(ph, type);
+            if (idx < 0) throw new Fail("в файле нет phdr типа 0x" + Long.toHexString(type));
+            slot = ph.get(idx);
+        }
+
+        // ---- dlopen via the PLT (dlopen is already imported by libmain) ----
+        final long dlopenSlot = dlopenGotSlot(d, ph);
         final long pltVa = findPlt(ph, d, dlopenSlot);
-        if (pltVa < 0) throw new IOException("не найден PLT-стаб, ведущий к GOT-слоту dlopen");
+        if (pltVa < 0) throw new Fail("не найден PLT-стаб, ведущий к GOT-слоту dlopen");
 
-        // ---- placement ----
-        long segVa = Math.max(VA_FLOOR, align(loadEnd, PAGE));
-        long segOff = align(Math.max(src.length, PAGE), PAGE);
-        if ((segVa % PAGE) != (segOff % PAGE)) throw new IOException("несовпадение vaddr/offset по странице");
+        // ---- where the stub goes: fresh 16K-aligned page above everything, appended to the file ----
+        long loadEnd = 0;
+        for (long[] p : ph) if (p[0] == PT_LOAD) loadEnd = Math.max(loadEnd, p[3] + p[5]);
+        final long segVa = Math.max(VA_FLOOR, align(loadEnd, PAGE));
+        final long segOff = align(Math.max(src.length, PAGE), PAGE);
+        if ((segVa % PAGE) != (segOff % PAGE)) throw new Fail("несовпадение vaddr/offset по странице");
 
-        final byte[] payload = (libName + "\u0000").getBytes("US-ASCII");
-        final int stubLen = 7 * 4 + payload.length;
-        if (stubLen > PAGE) throw new IOException("имя библиотеки слишком длинное");
-        if (Math.abs((segVa + 28) - (segVa + 8)) >= (1 << 20)) throw new IOException("adr вне диапазона");
-        if (Math.abs(pltVa - (segVa + 16)) >= (1L << 27)) throw new IOException("bl вне диапазона");
+        final byte[] nameBytes = (libName + "\u0000").getBytes("US-ASCII");
+        final int stubLen = 7 * 4 + nameBytes.length;
+        if (stubLen > PAGE) throw new Fail("имя библиотеки слишком длинное");
+
+        // ---- DT_RELACOUNT (or DT_SYMBOLIC) becomes DT_INIT ----
+        final long[] dynEntry = findFreeDynamicEntry(d, ph.get(dynIdx));
+        if (dynEntry == null) throw new Fail("в .dynamic нет свободной записи (ни DT_RELACOUNT, ни DT_SYMBOLIC)");
 
         final byte[] out = new byte[(int) segOff + stubLen];
         System.arraycopy(src, 0, out, 0, src.length);
-        final ByteBuffer o = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        final ByteBuffer o = le(out);
 
-        // 1) PT_NOTE -> PT_LOAD(R|X)
-        final int hdr = (int) ph.get(noteIdx)[6];
+        final int hdr = (int) slot[6];
         put32(o, hdr, PT_LOAD);
         put32(o, hdr + 4, PF_R | PF_X);
         put64(o, hdr + 8, segOff);
@@ -159,23 +148,93 @@ final class ElfPatcher {
         put64(o, hdr + 32, stubLen);
         put64(o, hdr + 40, stubLen);
         put64(o, hdr + 48, PAGE);
+        if (append) put16(o, 0x38, phnum + 1);
 
-        // 2) DT_RELACOUNT -> DT_INIT
-        put64(o, (int) relacountPos, DT_INIT);
-        put64(o, (int) relacountPos + 8, segVa);
+        put64(o, (int) dynEntry[0], DT_INIT);
+        put64(o, (int) dynEntry[0] + 8, segVa);
 
-        // 3) stub
         final int s = (int) segOff;
-        put32(o, s, 0xA9BF7BFD);            // stp x29, x30, [sp, #-16]!
-        put32(o, s + 4, 0x910003FD);        // mov x29, sp
+        put32(o, s, 0xA9BF7BFD);                          // stp x29, x30, [sp, #-16]!
+        put32(o, s + 4, 0x910003FD);                      // mov x29, sp
         put32(o, s + 8, adr(0, segVa + 8, segVa + 28));   // adr x0, payload name
-        put32(o, s + 12, 0x52800041);       // movz w1, #2 (RTLD_NOW)
+        put32(o, s + 12, 0x52800041);                     // movz w1, #2 (RTLD_NOW)
         put32(o, s + 16, bl(segVa + 16, pltVa));          // bl dlopen@plt
-        put32(o, s + 20, 0xA8C17BFD);       // ldp x29, x30, [sp], #16
-        put32(o, s + 24, 0xD65F03C0);       // ret
-        System.arraycopy(payload, 0, out, s + 28, payload.length);
+        put32(o, s + 20, 0xA8C17BFD);                     // ldp x29, x30, [sp], #16
+        put32(o, s + 24, 0xD65F03C0);                     // ret
+        System.arraycopy(nameBytes, 0, out, s + 28, nameBytes.length);
 
-        return new Result(out, segVa, segOff, pltVa, libName);
+        final String detail = String.format(java.util.Locale.US,
+                "стратегия %s, phdr по 0x%x, seg va=0x%x off=0x%x size=%d, %s -> DT_INIT, dlopen@plt=0x%x",
+                kind, slot[6], segVa, segOff, stubLen, dynEntry[1] == DT_RELACOUNT ? "DT_RELACOUNT" : "DT_SYMBOLIC",
+                pltVa);
+        return new Result(out, kind, detail, libName);
+    }
+
+    /** First file offset at or after {@code tableEnd} that already holds something. */
+    private static int firstUsedOffset(ByteBuffer d, List<long[]> ph, int tableEnd) throws Fail {
+        long best = Long.MAX_VALUE;
+        final int shoff = (int) u64(d, 0x28);
+        final int shentsize = u16(d, 0x3A);
+        final int shnum = u16(d, 0x3C);
+        if (shoff != 0 && shnum > 0 && shoff >= tableEnd) {
+            for (int i = 0; i < shnum; i++) {
+                final int base = shoff + i * shentsize;
+                final long off = u64(d, base + 24);
+                final long size = u64(d, base + 32);
+                if (size > 0 && off >= tableEnd) best = Math.min(best, off);
+            }
+        }
+        for (long[] p : ph) {
+            if (p[4] > 0 && p[2] >= tableEnd) best = Math.min(best, p[2]);
+        }
+        if (shoff >= tableEnd) best = Math.min(best, shoff);
+        if (best == Long.MAX_VALUE) throw new Fail("не понять, что идёт после таблицы phdr");
+        return (int) best;
+    }
+
+    private static long dlopenGotSlot(ByteBuffer d, List<long[]> ph) throws Fail, IOException {
+        long symtabVa = -1, strtabVa = -1, jmprelVa = -1, pltrelsz = -1;
+        final int dynIdx = indexOf(ph, PT_DYNAMIC);
+        final long dynOff = ph.get(dynIdx)[2], dynSize = ph.get(dynIdx)[4];
+        for (int k = 0; k < dynSize / 16; k++) {
+            final long tag = u64(d, (int) dynOff + k * 16);
+            final long val = u64(d, (int) dynOff + k * 16 + 8);
+            if (tag == DT_NULL) break;
+            if (tag == DT_SYMTAB) symtabVa = val;
+            else if (tag == DT_STRTAB) strtabVa = val;
+            else if (tag == DT_JMPREL) jmprelVa = val;
+            else if (tag == DT_PLTRELSZ) pltrelsz = val;
+        }
+        if (symtabVa < 0 || strtabVa < 0 || jmprelVa < 0 || pltrelsz <= 0) {
+            throw new Fail("в .dynamic нет symtab/strtab/jmprel");
+        }
+        final int symtab = (int) v2o(ph, symtabVa);
+        final int strtab = (int) v2o(ph, strtabVa);
+        final int jmprel = (int) v2o(ph, jmprelVa);
+        final int relCount = (int) (pltrelsz / 24);
+        for (int i = 0; i < relCount; i++) {
+            final int rel = jmprel + i * 24;
+            final long rOffset = u64(d, rel);
+            final long rInfo = u64(d, rel + 8);
+            final long symIdx = rInfo >>> 32;
+            final int stName = (int) u32(d, (int) (symtab + symIdx * 24));
+            if ("dlopen".equals(cstr(d, strtab + stName))) return rOffset;
+        }
+        throw new Fail("libmain.so не импортирует dlopen (нет в .rela.plt)");
+    }
+
+    /** DT_RELACOUNT -> DT_INIT slot, falling back to DT_SYMBOLIC; null when neither is present. */
+    private static long[] findFreeDynamicEntry(ByteBuffer d, long[] dyn) {
+        long symbolic = -1;
+        final int total = (int) (dyn[4] / 16);
+        for (int k = 0; k < total; k++) {
+            final int pos = (int) dyn[2] + k * 16;
+            final long tag = u64(d, pos);
+            if (tag == DT_NULL) break;
+            if (tag == DT_RELACOUNT) return new long[] {pos, DT_RELACOUNT};
+            if (tag == DT_SYMBOLIC) symbolic = pos;
+        }
+        return symbolic >= 0 ? new long[] {symbolic, DT_SYMBOLIC} : null;
     }
 
     private static long findPlt(List<long[]> ph, ByteBuffer d, long dlopenSlot) {
@@ -201,11 +260,87 @@ final class ElfPatcher {
         return -1;
     }
 
+    private static List<long[]> readPhdrs(ByteBuffer d, int phoff, int phentsize, int phnum) {
+        final List<long[]> ph = new ArrayList<>();
+        for (int i = 0; i < phnum; i++) {
+            final int base = phoff + i * phentsize;
+            ph.add(new long[] {
+                u32(d, base),        // 0 type
+                u32(d, base + 4),    // 1 flags
+                u64(d, base + 8),    // 2 offset
+                u64(d, base + 16),   // 3 vaddr
+                u64(d, base + 32),   // 4 filesz
+                u64(d, base + 40),   // 5 memsz
+                base                 // 6 header position
+            });
+        }
+        return ph;
+    }
+
+    private static int indexOf(List<long[]> ph, long type) {
+        for (int i = 0; i < ph.size(); i++) if (ph.get(i)[0] == type) return i;
+        return -1;
+    }
+
     private static long v2o(List<long[]> ph, long va) throws IOException {
         for (long[] p : ph) {
             if (p[0] == PT_LOAD && va >= p[3] && va < p[3] + p[4]) return p[2] + (va - p[3]);
         }
         throw new IOException("vaddr 0x" + Long.toHexString(va) + " не отображён ни одним PT_LOAD");
+    }
+
+    /**
+     * Human readable summary of the file an operator can send back when every strategy fails: which program headers
+     * exist, how much .dynstr padding there is, and whether a phdr slot after the table is free.
+     */
+    static String describe(byte[] src) {
+        try {
+            final ByteBuffer d = le(src);
+            final int phoff = (int) u64(d, 0x20);
+            final int phentsize = u16(d, 0x36);
+            final int phnum = u16(d, 0x38);
+            final List<long[]> ph = readPhdrs(d, phoff, phentsize, phnum);
+            final StringBuilder sb = new StringBuilder();
+            sb.append("ELF: ").append(src.length).append(" байт, phdrs=").append(phnum).append('\n');
+            for (int i = 0; i < ph.size(); i++) {
+                final long[] p = ph.get(i);
+                if (p[0] == 0) continue;
+                sb.append(String.format(java.util.Locale.US, "  [%d] type=0x%x off=0x%x va=0x%x filesz=%d%n",
+                        i, p[0], p[2], p[3], p[4]));
+            }
+            sb.append("есть PT_NOTE: ").append(indexOf(ph, PT_NOTE) >= 0)
+              .append(", PT_GNU_EH_FRAME: ").append(indexOf(ph, PT_GNU_EH_FRAME) >= 0)
+              .append(", PT_GNU_RELRO: ").append(indexOf(ph, PT_GNU_RELRO) >= 0).append('\n');
+            final int dynIdx = indexOf(ph, PT_DYNAMIC);
+            if (dynIdx >= 0) {
+                long strtabVa = -1, strsz = -1;
+                final long dynOff = ph.get(dynIdx)[2], dynSize = ph.get(dynIdx)[4];
+                int total = (int) (dynSize / 16), firstNull = -1;
+                for (int k = 0; k < total; k++) {
+                    final long tag = u64(d, (int) dynOff + k * 16);
+                    if (tag == DT_NULL) { firstNull = k; break; }
+                    if (tag == DT_STRTAB) strtabVa = u64(d, (int) dynOff + k * 16 + 8);
+                    else if (tag == DT_STRSZ) strsz = u64(d, (int) dynOff + k * 16 + 8);
+                }
+                if (strtabVa >= 0 && strsz > 0) {
+                    final int strtab = (int) v2o(ph, strtabVa);
+                    int used = (int) strsz;
+                    while (used > 0 && d.get(strtab + used - 1) == 0) used--;
+                    sb.append("dynstr: размер ").append(strsz).append(", свободно ").append((int) strsz - used).append('\n');
+                }
+                sb.append("dynamic: слотов ").append(total).append(", свободных после первого DT_NULL ")
+                  .append(firstNull < 0 ? 0 : total - firstNull).append('\n');
+            }
+            final int tableEnd = phoff + phnum * phentsize;
+            try {
+                sb.append("после таблицы phdr свободно: ").append(firstUsedOffset(d, ph, tableEnd) - tableEnd).append('\n');
+            } catch (Fail e) {
+                sb.append("после таблицы phdr: не определить\n");
+            }
+            return sb.toString().trim();
+        } catch (RuntimeException | IOException e) {
+            return "не удалось разобрать ELF: " + e;
+        }
     }
 
     private static long align(long v, long a) { return (v + a - 1) / a * a; }
@@ -220,17 +355,22 @@ final class ElfPatcher {
     }
 
     private static int bl(long insnVa, long targetVa) throws IOException {
+        // AArch64: relative to the instruction itself (PC), not PC+4 as on ARM32
         final long imm = targetVa - insnVa;
         if (imm % 4 != 0) throw new IOException("bl: смещение не кратно 4");
         final long imm26 = (imm >> 2) & 0x03FFFFFFL;
         return (int) (0x94000000L | imm26);
     }
 
+    private static ByteBuffer le(byte[] b) { return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN); }
+
     private static int u16(ByteBuffer d, int off) { return d.getShort(off) & 0xFFFF; }
 
     private static long u32(ByteBuffer d, int off) { return d.getInt(off) & 0xFFFFFFFFL; }
 
     private static long u64(ByteBuffer d, int off) { return d.getLong(off); }
+
+    private static void put16(ByteBuffer d, int off, int v) { d.putShort(off, (short) v); }
 
     private static void put32(ByteBuffer d, int off, int v) { d.putInt(off, v); }
 

@@ -51,6 +51,7 @@ public final class MainActivity extends Activity {
         root.addView(cleanup);
 
         root.addView(button("Проверить устройство", v -> run(() -> Deployer.probe())));
+        root.addView(button("Сохранить libmain.so на карту", v -> run(Deployer::dumpLibmain)));
 
         root.addView(button("Установить мод", v -> run(() -> {
             final String payloadName = Deployer.randomPayloadName();

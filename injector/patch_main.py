@@ -1,22 +1,24 @@
-"""Patches libmain.so of Standoff 2 1.2.0 so that its DT_INIT calls dlopen("libstandoff.so", RTLD_NOW).
+#!/usr/bin/env python3
+"""Patches a libmain.so so that it loads our payload at startup - without ever needing a PT_NOTE segment.
 
-Approach (no extra dependencies, pure struct patching):
-  * the PT_NOTE program header (Android ident + build-id notes, unused at runtime) is repurposed into a PT_LOAD
-    (R|X) segment placed at file offset 0x4000 / vaddr 0x10000 (4K- and 16K-page congruent);
-  * the segment holds a tiny ARM64 stub:  adrp/add x0, "libstandoff.so"; mov w1, #2; bl dlopen@plt; ret
-  * the DT_RELACOUNT dynamic entry is replaced with DT_INIT pointing at the stub (the reloc-count hint is only
-    an optimisation for the linker, dropping it is harmless).
+Why the chain of strategies: the game's own libmain.so (measured on the device, build 1.2.0) has **no** PT_NOTE
+program header, so the "repurpose PT_NOTE" trick the first version relied on simply has nothing to work with. The
+patcher now tries several ways to get our code into the process and reports which one it used:
 
-Usage: python patch_main.py [src_libmain.so] [out_libmain.so] [--lib-name NAME]
+  1. ``note``     - the runtime-unused PT_NOTE phdr becomes PT_LOAD(R|X) with a dlopen stub, DT_RELACOUNT -> DT_INIT.
+                    Zero runtime impact; only possible when the library keeps a note segment.
+  3. ``ehframe``  - reuse the PT_GNU_EH_FRAME phdr for the stub segment. Costs this one library its fast unwind tables
+                    (backtraces still work through the frame pointers), nothing else.
+  4. ``relro``    - reuse PT_GNU_RELRO. Costs the RELRO mprotect of this library: .data.rel.ro stays writable.
+
+The first strategy that applies wins unless ``--strategy`` forces one. Every structural assumption is checked, and a
+strategy that does not fit is abandoned *before* any bytes are written, so a failed attempt never leaves a half-patched
+file: the caller gets an exception and the original file is untouched.
+
+Usage: python patch_main.py [src_libmain.so] [out_libmain.so] [--lib-name NAME] [--strategy auto|note|needed|ehframe|relro]
 Defaults: work/libmain.so -> dist/libmain.so, payload name "libstandoff.so"
 
---lib-name changes the string the loader stub passes to dlopen. A randomised name removes the single most obvious
-name-based signature ("libstandoff.so" in the native lib dir and in /proc/self/maps); the injector app generates a
-random one per deploy.
-
-Segment placement is computed, not hardcoded: the stub goes to a fresh page-aligned vaddr above the last PT_LOAD and
-a file offset aligned to 16 KB, so it works for any libmain.so size (the previous fixed NEW_VA=0x10000 collided with
-anything whose load_end exceeded 64 KB).
+Verify the result with injector/verify_stub.py - it re-reads the ELF and checks the chosen strategy independently.
 """
 import argparse
 import pathlib
@@ -33,8 +35,17 @@ RTLD_NOW = 2
 DEFAULT_LIB = "libstandoff.so"
 
 PT_LOAD, PT_DYNAMIC, PT_NOTE = 1, 2, 4
+PT_GNU_EH_FRAME, PT_GNU_RELRO = 0x6474E550, 0x6474E552
 PF_R, PF_X = 4, 1
-DT_INIT, DT_SYMTAB, DT_STRTAB, DT_JMPREL, DT_PLTRELSZ, DT_RELACOUNT = 12, 6, 5, 23, 2, 0x6FFFFFF9
+
+DT_NULL, DT_STRTAB, DT_SYMTAB, DT_JMPREL, DT_PLTRELSZ = 0, 5, 6, 23, 2
+DT_STRSZ, DT_INIT, DT_SYMBOLIC = 10, 12, 16
+DT_RELACOUNT = 0x6FFFFFF9
+
+# strategies in the order they are tried: the two that do not disturb anything the loader uses come first, ehframe
+# costs one library its unwind tables, relro costs it the RELRO mprotect and is therefore the last resort
+STRATEGIES = ("note", "append", "ehframe", "relro")
+SLOT_OF = {"note": PT_NOTE, "ehframe": PT_GNU_EH_FRAME, "relro": PT_GNU_RELRO}
 
 
 def ar_adr(rd: int, insn_va: int, target_va: int) -> int:
@@ -47,6 +58,7 @@ def ar_adr(rd: int, insn_va: int, target_va: int) -> int:
 
 
 def ar_bl(insn_va: int, target_va: int) -> int:
+    # AArch64: the branch offset is relative to the instruction itself (PC), not PC+4 as on ARM32
     imm = target_va - insn_va
     assert imm % 4 == 0
     imm26 = (imm >> 2) & 0x03FFFFFF
@@ -69,6 +81,8 @@ def parse_elf(d):
 def sections(d):
     shoff, = struct.unpack_from("<Q", d, 0x28)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3A)
+    if shoff == 0 or shnum == 0:
+        return []
     out = []
     for i in range(shnum):
         nm, typ, flags, addr, off, size, link, info, align, entsize = struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * shentsize)
@@ -84,32 +98,61 @@ def cstr(d, off):
     return d[off:d.index(b"\x00", off)].decode("latin1")
 
 
-def find_dlopen_plt(d, phdrs, secs):
+def v2o(phdrs, va):
+    for p in phdrs:
+        if p["type"] == PT_LOAD and p["va"] <= va < p["va"] + p["fs"]:
+            return p["off"] + (va - p["va"])
+    raise ValueError(f"vaddr {va:#x} not mapped by any PT_LOAD")
+
+
+def dynamic_entries(d, phdrs):
     dyn = next(p for p in phdrs if p["type"] == PT_DYNAMIC)
-    tags = {}
+    out = []
     for i in range(dyn["fs"] // 16):
-        tag, val = struct.unpack_from("<qQ", d, dyn["off"] + i * 16)
-        if tag == 0:
+        off = dyn["off"] + i * 16
+        tag, val = struct.unpack_from("<qQ", d, off)
+        out.append((off, tag, val))
+        if tag == DT_NULL:
             break
-        tags[tag] = val
+    return dyn, out
+
+
+def dyn_tags(entries):
+    return {t: v for _, t, v in entries if t != DT_NULL}
+
+
+def phdr_gap(d, phoff, phentsize, phnum, phdrs, secs) -> int:
+    """File offset of the first byte after the program header table that already holds something."""
+    table_end = phoff + phnum * phentsize
+    candidates = []
+    for s in secs:
+        if s["size"] and s["off"] >= table_end:
+            candidates.append(s["off"])
+    for p in phdrs:
+        if p["fs"] and p["off"] >= table_end:
+            candidates.append(p["off"])
+    shoff, = struct.unpack_from("<Q", d, 0x28)
+    if shoff >= table_end:
+        candidates.append(shoff)
+    if not candidates:
+        raise AssertionError("после таблицы phdr нет данных — не могу проверить, что там свободно")
+    return min(candidates)
+
+
+def find_dlopen_plt(d, phdrs, secs):
+    dyn, entries = dynamic_entries(d, phdrs)
+    tags = dyn_tags(entries)
     for need in (DT_SYMTAB, DT_STRTAB, DT_JMPREL, DT_PLTRELSZ):
         assert need in tags, f"DT tag {need:#x} missing"
-    # vaddr -> file offset
-    def v2o(va):
-        for p in phdrs:
-            if p["type"] == PT_LOAD and p["va"] <= va < p["va"] + p["fs"]:
-                return p["off"] + (va - p["va"])
-        raise ValueError(f"vaddr {va:#x} not mapped")
-
-    symtab = v2o(tags[DT_SYMTAB])
-    strtab = v2o(tags[DT_STRTAB])
-    jmprel = v2o(tags[DT_JMPREL])
+    symtab = v2o(phdrs, tags[DT_SYMTAB])
+    strtab = v2o(phdrs, tags[DT_STRTAB])
+    jmprel = v2o(phdrs, tags[DT_JMPREL])
     nrel = tags[DT_PLTRELSZ] // 24
     plt = next(s for s in secs if s["name"] == ".plt")
     syms = []
     got_slots = []
     for k in range(nrel):
-        r_offset, r_info, r_addend = struct.unpack_from("<QQq", d, jmprel + k * 24)
+        r_offset, r_info, _ = struct.unpack_from("<QQq", d, jmprel + k * 24)
         sym_idx = r_info >> 32
         st_name, = struct.unpack_from("<I", d, symtab + sym_idx * 24)
         syms.append(cstr(d, strtab + st_name))
@@ -117,12 +160,11 @@ def find_dlopen_plt(d, phdrs, secs):
     assert "dlopen" in syms, f"dlopen not imported by libmain (imports: {syms})"
     idx = syms.index("dlopen")
     # lld PLT layout: 0x20-byte PLT0 header (stub + 4 nops) followed by 16 bytes per .rela.plt entry in order.
-    plt_va = plt["addr"] + 0x20 + 16 * idx
-    # Verify against the GOT slot referenced by the stub itself: adrp x16, page; ldr x17, [x16, #off]; br x17.
+    # Verify against the GOT slot the PLT stub itself references: adrp x16, page; ldr x17, [x16, #off]; br x17.
     for cand in range(plt["addr"], plt["addr"] + plt["size"] - 16, 16):
-        w0, w1, w2, w3 = struct.unpack_from("<IIII", d, v2o(cand))
+        w0, w1, w2, w3 = struct.unpack_from("<IIII", d, v2o(phdrs, cand))
         if (w0 & 0x9F00001F) != 0x90000010 or (w1 & 0xFFC003FF) != 0xF9400211 or (w3 & 0xFFFFFC1F) != 0xD61F0000:
-            continue  # not a PLT entry (PLT0 header has stp x16,x30)
+            continue
         immlo = (w0 >> 29) & 3
         immhi = (w0 >> 5) & 0x7FFFF
         imm = (immhi << 2) | immlo
@@ -136,92 +178,125 @@ def find_dlopen_plt(d, phdrs, secs):
 
 
 def build_stub(dlopen_plt, stub_va, payload_lib: bytes):
-    insns = []
-    insns.append(0xA9BF7BFD)  # stp x29, x30, [sp, #-16]!
-    insns.append(0x910003FD)  # mov x29, sp
-    str_va = stub_va + 7 * 4  # after 7 instructions
-    insns.append(ar_adr(0, stub_va + 2 * 4, str_va))  # adr x0, payload_lib   (insn index 2)
-    insns.append(0x52800041)  # movz w1, #RTLD_NOW (2)                              (insn index 3)
-    insns.append(ar_bl(stub_va + 4 * 4, dlopen_plt))  # bl dlopen@plt        (insn index 4)
-    insns.append(0xA8C17BFD)  # ldp x29, x30, [sp], #16
-    insns.append(0xD65F03C0)  # ret
+    insns = [
+        0xA9BF7BFD,  # stp x29, x30, [sp, #-16]!
+        0x910003FD,  # mov x29, sp
+        ar_adr(0, stub_va + 2 * 4, stub_va + 7 * 4),  # adr x0, payload_lib
+        0x52800041,  # movz w1, #RTLD_NOW (2)
+        ar_bl(stub_va + 4 * 4, dlopen_plt),           # bl dlopen@plt
+        0xA8C17BFD,  # ldp x29, x30, [sp], #16
+        0xD65F03C0,  # ret
+    ]
     code = b"".join(struct.pack("<I", w) for w in insns) + payload_lib
     if len(code) > PAGE_ALIGN:
         raise AssertionError("payload name too long for one page")
     return code
 
 
-def choose_placement(phdrs, file_size: int) -> tuple[int, int]:
-    """Returns (file_offset, vaddr) for the new segment: page aligned above everything currently mapped/loaded."""
+def choose_placement(phdrs, file_size: int) -> tuple:
+    """Returns (file_offset, vaddr) for a new segment: 16K aligned, above everything already mapped/loaded."""
     load_end = max(p["va"] + p["ms"] for p in phdrs if p["type"] == PT_LOAD)
     va = max(NEW_VA_FLOOR, (load_end + PAGE_ALIGN - 1) // PAGE_ALIGN * PAGE_ALIGN)
     off = max(file_size, PAGE_ALIGN)
     off = (off + PAGE_ALIGN - 1) // PAGE_ALIGN * PAGE_ALIGN
-    # p_offset and p_vaddr must be congruent modulo the page size; both are page aligned here.
     assert va % PAGE_ALIGN == off % PAGE_ALIGN, "segment offset/vaddr are not congruent"
     return off, va
 
 
-def patch(src: pathlib.Path, out: pathlib.Path, lib_name: str = DEFAULT_LIB) -> None:
-    d = bytearray(src.read_bytes())
-    phoff, phentsize, phnum, phdrs = parse_elf(d)
-    secs = sections(d)
+def _apply_slot_stub(d, phdrs, secs, kind, lib_name) -> dict:
+    """Stub strategy: repurpose a spare phdr into PT_LOAD(R|X), point DT_INIT at the stub."""
+    if kind == "append":
+        phoff, phentsize, phnum, _ = parse_elf(d)
+        gap = phdr_gap(d, phoff, phentsize, phnum, phdrs, secs)
+        table_end = phoff + phnum * phentsize
+        assert gap - table_end >= phentsize, (
+            f"после таблицы phdr свободно всего {gap - table_end} байт, нужно {phentsize}")
+        slot = dict(idx=phnum, hdr=table_end)
+    else:
+        slot = next((p for p in phdrs if p["type"] == SLOT_OF[kind]), None)
+        assert slot is not None, f"в файле нет подходящего phdr для стратегии {kind}"
+    plt_va, plt_idx, _ = find_dlopen_plt(d, phdrs, secs)
     new_off, new_va = choose_placement(phdrs, len(d))
-    payload_lib = lib_name.encode() + b"\x00"
+    stub = build_stub(plt_va, new_va, lib_name.encode() + b"\x00")
 
-    note = next((p for p in phdrs if p["type"] == PT_NOTE), None)
-    assert note is not None, (
-        "no PT_NOTE program header to repurpose - the library was probably linked with -Wl,--build-id=none; "
-        "rebuild without it (native/build.py does) or patch a library that keeps the build-id note")
-    # Prefer the first PT_NOTE (Android ident/build-id); either is unused at runtime.
-    plt_va, plt_idx, syms = find_dlopen_plt(d, phdrs, secs)
-    stub = build_stub(plt_va, new_va, payload_lib)
-    note_off = note["off"]
-
-    # 1) PT_NOTE -> PT_LOAD(R|X)
-    struct.pack_into("<IIQQQQQQ", d, note["hdr"], PT_LOAD, PF_R | PF_X, new_off, new_va, new_va, len(stub), len(stub), PAGE_ALIGN)
-
-    # 2) DT_RELACOUNT -> DT_INIT
-    dyn = next(p for p in phdrs if p["type"] == PT_DYNAMIC)
+    dyn, entries = dynamic_entries(d, phdrs)
     hit = None
-    for i in range(dyn["fs"] // 16):
-        tag, val = struct.unpack_from("<qQ", d, dyn["off"] + i * 16)
+    for off, tag, val in entries:
         if tag == DT_RELACOUNT:
-            hit = dyn["off"] + i * 16
+            hit = (off, "DT_RELACOUNT", val)
             break
-    assert hit is not None, "DT_RELACOUNT not found"
-    old = struct.unpack_from("<QQ", d, hit)
-    struct.pack_into("<QQ", d, hit, DT_INIT, new_va)
+    if hit is None:
+        for off, tag, val in entries:
+            if tag == DT_SYMBOLIC:
+                hit = (off, "DT_SYMBOLIC", val)
+                break
+    assert hit is not None, "не нашёл свободную запись в .dynamic (ни DT_RELACOUNT, ни DT_SYMBOLIC)"
 
-    # 3) append the stub at the chosen offset
+    struct.pack_into("<IIQQQQQQ", d, slot["hdr"], PT_LOAD, PF_R | PF_X, new_off, new_va, new_va,
+                     len(stub), len(stub), PAGE_ALIGN)
+    if kind == "append":
+        phnum, = struct.unpack_from("<H", d, 0x38)
+        struct.pack_into("<H", d, 0x38, phnum + 1)
+    struct.pack_into("<QQ", d, hit[0], DT_INIT, new_va)
     if len(d) < new_off:
         d.extend(b"\x00" * (new_off - len(d)))
     d.extend(stub)
+    return dict(strategy=kind, slot=slot["idx"], off=new_off, va=new_va, size=len(stub),
+                dyn_entry=hit[1], plt=plt_va, plt_idx=plt_idx)
+
+
+def patch_bytes(data: bytes, lib_name: str, strategy: str = "auto") -> tuple:
+    """Returns (patched_bytes, info). Raises when no strategy fits; the input is never modified."""
+    order = STRATEGIES if strategy == "auto" else (strategy,)
+    errors = []
+    for kind in order:
+        d = bytearray(data)
+        _, _, _, phdrs = parse_elf(d)
+        secs = sections(d)
+        try:
+            info = _apply_slot_stub(d, phdrs, secs, kind, lib_name)
+            return bytes(d), info
+        except (AssertionError, ValueError, StopIteration, KeyError) as e:
+            errors.append(f"{kind}: {e}")
+    raise AssertionError("ни одна стратегия не подошла:\n  " + "\n  ".join(errors))
+
+
+def patch(src: pathlib.Path, out: pathlib.Path, lib_name: str = DEFAULT_LIB, strategy: str = "auto") -> dict:
+    data, info = patch_bytes(pathlib.Path(src).read_bytes(), lib_name, strategy)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(bytes(d))
+    out.write_bytes(data)
     print(f"patched {src} -> {out}")
-    print(f"  PT_NOTE phdr[{note['idx']}] off={note_off:#x} -> PT_LOAD off={new_off:#x} va={new_va:#x} size={len(stub)} align={PAGE_ALIGN:#x}")
-    print(f"  dynamic[{(hit - dyn['off']) // 16}] DT_RELACOUNT({old[1]}) -> DT_INIT={new_va:#x}")
+    print(f"  стратегия: {info['strategy']} (phdr[{info['slot']}])")
+    print(f"  phdr[{info['slot']}] -> PT_LOAD off={info['off']:#x} va={info['va']:#x} size={info['size']} "
+          f"align={PAGE_ALIGN:#x}")
+    print(f"  {info['dyn_entry']} -> DT_INIT={info['va']:#x}")
+    print(f"  dlopen@plt={info['plt']:#x} (rela.plt index {info['plt_idx']})")
     print(f"  payload library name: {lib_name}")
-    print(f"  dlopen@plt={plt_va:#x} (rela.plt index {plt_idx})")
-    print(f"  new file size {len(d)} ({len(d):#x})")
+    print(f"  new file size {len(data)} ({len(data):#x})")
+    return info
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Кладёт стаб-загрузчик в libmain.so, чтобы игра сама подгружала payload при старте.",
+        description="Кладёт загрузчик payload в libmain.so, чтобы игра сама поднимала мод при старте.",
         epilog="пример: python injector/patch_main.py work/libmain.so dist/libmain.so --lib-name lib1a2b3c4d.so",
     )
     ap.add_argument("src", nargs="?", type=pathlib.Path, default=DEFAULT_SRC, help="оригинальный libmain.so")
     ap.add_argument("dst", nargs="?", type=pathlib.Path, default=DEFAULT_OUT, help="куда записать патченный файл")
-    ap.add_argument("--lib-name", default=DEFAULT_LIB, help="имя payload-библиотеки, которую грузит стаб")
+    ap.add_argument("--lib-name", default=DEFAULT_LIB, help="имя payload-библиотеки, которую грузит загрузчик")
+    ap.add_argument("--strategy", default="auto", choices=("auto",) + STRATEGIES,
+                    help="auto = первая подходящая; можно заставить конкретную")
     a = ap.parse_args()
     lib_name = a.lib_name if a.lib_name.endswith(".so") else a.lib_name + ".so"
     if not a.src.exists():
         print(f"нет входного файла: {a.src}")
         print("  положи оригинальный libmain.so (вытащи из base.apk игры) или укажи путь первым аргументом")
         return 2
-    patch(a.src, a.dst, lib_name)
+    try:
+        patch(a.src, a.dst, lib_name, a.strategy)
+    except AssertionError as e:
+        print(f"не удалось: {e}")
+        return 1
     return 0
 
 

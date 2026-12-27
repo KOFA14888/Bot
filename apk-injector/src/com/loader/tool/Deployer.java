@@ -71,6 +71,30 @@ final class Deployer {
         }
     }
 
+    /**
+     * Copies the game's libmain.so to shared storage, so a patch that does not fit this build can be diagnosed on a PC
+     * instead of guessing from screenshots.
+     */
+    static String dumpLibmain() {
+        final String out = "/sdcard/Download/libmain.so";
+        final String script = String.join("\n",
+                "set -e",
+                "PKG=" + PKG,
+                "APK=$(pm path $PKG | head -n 1 | sed 's/^package://' | tr -d '\\r')",
+                "DIR=\"${APK%/base.apk}/lib/arm64\"",
+                "mkdir -p /sdcard/Download",
+                "cp -f \"$DIR/libmain.so\" " + out,
+                "chmod 644 " + out,
+                "echo \"saved: " + out + "\"",
+                "sha256sum " + out,
+                "stat -c 'размер %s байт' " + out);
+        try {
+            return runRoot(script);
+        } catch (IOException | InterruptedException e) {
+            return "ошибка: " + e;
+        }
+    }
+
     static DeployResult deploy(Context ctx, String payloadName, int cleanupAfterSec) {
         final DeployResult res = new DeployResult();
         final StringBuilder log = new StringBuilder();
@@ -108,14 +132,24 @@ final class Deployer {
                 return res;
             }
 
-            // 2) patch in-process
+            // 2) patch in-process; the patcher picks whichever injection strategy this libmain.so supports
             final byte[] src = readAll(orig);
-            final ElfPatcher.Result pr = ElfPatcher.patch(src, payloadName);
+            ElfPatcher.Result pr;
+            try {
+                pr = ElfPatcher.patch(src, payloadName, "auto");
+            } catch (IOException e) {
+                // nothing was written: on failure the patcher never produces a partial file
+                res.ok = false;
+                res.log = log.append("патч не удался: ").append(e.getMessage()).append('\n')
+                        .append("--- разбор файла (пришли скриншот, если снова не выйдет) ---\n")
+                        .append(ElfPatcher.describe(src)).append('\n')
+                        .append("файл для диагностики: сохрани кнопкой «Сохранить libmain.so на карту»").toString();
+                return res;
+            }
             try (OutputStream os = new FileOutputStream(patched)) {
                 os.write(pr.data);
             }
-            log.append(String.format(Locale.US, "патч: seg va=0x%x off=0x%x plt=0x%x имя=%s%n",
-                    pr.segmentVa, pr.segmentOff, pr.pltVa, pr.payloadName));
+            log.append("патч: ").append(pr.detail).append('\n');
 
             // 3) install: temp file + mv, never a partially written libmain.so
             final String install = String.join("\n",
