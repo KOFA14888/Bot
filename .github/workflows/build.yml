@@ -86,7 +86,7 @@ jobs:
           machine=$(readelf -h dist/libstandoff.so | awk '/Machine/{print $2, $3}')
           echo "::warning::ELF: ${machine:-?}, размер $(stat -c %s dist/libstandoff.so) байт, sha256 $(sha256sum dist/libstandoff.so | cut -d' ' -f1)"
           for marker in standoff_report.txt aim_effect "camera probe" "Диаг" "Отправить отчёт"; do
-            n=$(grep -a -o -F -- "$marker" dist/libstandoff.so | wc -l)
+            n=$(grep -a -o -F -- "$marker" dist/libstandoff.so | wc -l || true)
             echo "::warning::маркер «$marker» в бинарнике: $n"
           done
           echo "::warning::PT_LOAD сегментов: $(readelf -l dist/libstandoff.so | grep -c LOAD)"
@@ -154,9 +154,10 @@ jobs:
           cp -f apk-injector/dist/loader.apk dist/loader.apk
           sha256sum dist/loader.apk | tee dist/loader.apk.sha256
           echo "::warning::loader.apk: $(stat -c %s dist/loader.apk) байт, sha256 $(sha256sum dist/loader.apk | cut -d' ' -f1)"
+          # classes.dex is deflated inside the zip, so the strings are searched in the unpacked dex
           for marker in "Забрать отчёт" "Установить мод" "repatch"; do
-            n=$(grep -a -o -F -- "$marker" dist/loader.apk | wc -l)
-            echo "::warning::маркер «$marker» в loader.apk: $n"
+            n=$(unzip -p dist/loader.apk classes.dex 2>/dev/null | grep -a -o -F -- "$marker" | wc -l || true)
+            echo "::warning::маркер «$marker» в loader.apk: ${n:-0}"
           done
 
       # Proves the Java port and the Python reference produce the same bytes, on two inputs: a library that has a
