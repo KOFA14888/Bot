@@ -107,8 +107,20 @@ NAME=$(cat "$BK/payload.name" 2>/dev/null)
 [ -n "$NAME" ] && rm -f "$DIR/$NAME"
 rm -f "$BK/payload.name"
 sync
-ls -laZ "$DIR/libmain.so"
+ls -la "$DIR" | head -12
 sha256sum "$BK/libmain.so.orig" "$DIR/libmain.so"
+echo '== вердикт'
+A=$(sha256sum "$BK/libmain.so.orig" | cut -d' ' -f1)
+B=$(sha256sum "$DIR/libmain.so" | cut -d' ' -f1)
+[ "$A" = "$B" ] && echo 'libmain.so на диске: оригинал' || echo 'libmain.so на диске: НЕ оригинал'
+[ -n "$NAME" ] && [ -e "$DIR/$NAME" ] && echo 'payload на диске: ещё лежит' || echo 'payload на диске: удалён'
+PID=$(pidof $PKG 2>/dev/null || true)
+if [ -z "$PID" ]; then echo 'игра не запущена: следующий старт будет чистым'; exit 0; fi
+if [ -n "$NAME" ] && grep -q "$NAME" /proc/$PID/maps 2>/dev/null; then
+  echo "мод в памяти (pid $PID): активен"
+else
+  echo "мод в памяти (pid $PID): не отображён"
+fi
 """
 
 RESTORE_SH = r"""#!/system/bin/sh

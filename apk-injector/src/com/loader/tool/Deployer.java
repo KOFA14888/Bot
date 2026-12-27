@@ -203,6 +203,13 @@ final class Deployer {
      * Puts the original libmain.so and the payload back / removes them. With forceStop=false the game keeps running:
      * the rename does not disturb the already mapped files, the on-disk state becomes pristine.
      */
+    /**
+     * Restores the stock libmain.so and deletes the payload from disk. The game keeps both libraries mapped, so the mod
+     * stays alive - but the files are pristine again.
+     *
+     * <p>Ends with a verdict instead of "probably fine": the on-disk hash must equal the backup, the payload file must
+     * be gone, and if the game is running its maps are checked to show whether the mod is still loaded.
+     */
     static String cleanup(boolean forceStop) {
         final String script = String.join("\n",
                 "PKG=" + PKG,
@@ -211,17 +218,28 @@ final class Deployer {
                 "BK=" + BACKUP,
                 "[ -f \"$BK/libmain.so.orig\" ] || { echo 'ERR: нет бэкапа'; exit 1; }",
                 forceStop ? "am force-stop $PKG; sleep 1" : "true",
+                "NAME=$(cat \"$BK/payload.name\" 2>/dev/null)",
                 "cp -f \"$BK/libmain.so.orig\" \"$DIR/.lm.new\"",
                 "chmod 755 \"$DIR/.lm.new\"",
                 "chown system:system \"$DIR/.lm.new\" 2>/dev/null || true",
                 "chcon u:object_r:apk_data_file:s0 \"$DIR/.lm.new\" 2>/dev/null || true",
                 "mv -f \"$DIR/.lm.new\" \"$DIR/libmain.so\"",
-                "NAME=$(cat \"$BK/payload.name\" 2>/dev/null)",
                 "[ -n \"$NAME\" ] && rm -f \"$DIR/$NAME\"",
                 "rm -f \"$BK/payload.name\"",
                 "sync",
-                "ls -laZ \"$DIR\" | head -12",
-                "sha256sum \"$BK/libmain.so.orig\" \"$DIR/libmain.so\"");
+                "echo '== файлы'",
+                "ls -la \"$DIR\" | head -12",
+                "echo '== хеши'",
+                "sha256sum \"$BK/libmain.so.orig\" \"$DIR/libmain.so\"",
+                "echo '== вердикт'",
+                "A=$(sha256sum \"$BK/libmain.so.orig\" | cut -d' ' -f1)",
+                "B=$(sha256sum \"$DIR/libmain.so\" | cut -d' ' -f1)",
+                "if [ \"$A\" = \"$B\" ]; then echo 'libmain.so на диске: оригинал'; else echo 'libmain.so на диске: НЕ оригинал'; fi",
+                "if [ -n \"$NAME\" ] && [ -e \"$DIR/$NAME\" ]; then echo 'payload на диске: ещё лежит'; else echo 'payload на диске: удалён'; fi",
+                "PID=$(pidof $PKG 2>/dev/null || true)",
+                "if [ -z \"$PID\" ]; then echo 'игра не запущена: следующий старт будет чистым'; exit 0; fi",
+                "if [ -n \"$NAME\" ] && grep -q \"$NAME\" /proc/$PID/maps 2>/dev/null; then "
+                    + "echo \"мод в памяти (pid $PID): активен\"; else echo \"мод в памяти (pid $PID): не отображён\"; fi");
         try {
             return runRoot(script);
         } catch (IOException | InterruptedException e) {
