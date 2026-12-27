@@ -72,6 +72,18 @@ jobs:
             sha256sum dist/libmain.so | tee dist/libmain.so.sha256
           } 2>&1 | tee dist/patch.log
 
+      # The Actions log/artifact endpoints are not reachable from every tooling setup, but annotations are always on
+      # api.github.com: on failure the tail of the patch log is republished as error annotations.
+      - name: diagnostics
+        if: failure()
+        run: |
+          f=dist/patch.log
+          [ -f "$f" ] || { echo "::error::patch.log не создан"; exit 0; }
+          tail -n 30 "$f" | sed -e 's/%/%25/g' -e 's/\r//g' | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::${line}"
+          done
+          exit 0
+
       # uploaded even when the patch step fails, so a red run is diagnosable without the Actions log endpoint
       - uses: actions/upload-artifact@v4
         if: always()
