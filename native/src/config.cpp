@@ -44,8 +44,11 @@ std::string own_dir() {
 std::string own_file(const char* name) { return own_dir() + name; }
 
 void config_load() {
-    std::ifstream f(own_file("standoff.cfg"));
-    if (!f) return;
+    std::ifstream f(own_file(kConfigName));
+    if (!f) {
+        f.open(own_file(kConfigNameLegacy));   // migrate from the old, more recognisable name
+        if (!f) return;
+    }
     std::string line;
     int n = 0;
     while (std::getline(f, line)) {
@@ -153,7 +156,7 @@ void config_load() {
 }
 
 void config_save() {
-    const std::string path = own_file("standoff.cfg");
+    const std::string path = own_file(kConfigName);
     const Config& c = g_cfg;
     std::ofstream f(path, std::ios::trunc);
     if (!f) {

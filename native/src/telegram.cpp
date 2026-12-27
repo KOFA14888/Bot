@@ -65,14 +65,10 @@ void load_file_locked() {
     g_chat.clear();
     g_source.clear();
     const std::string dir = own_dir();
-    const char* candidates[] = {
-        nullptr,  // filled below with dir + name
-        "/storage/emulated/0/Android/data/PLACEHOLDER",
-        "/data/local/tmp/standoff_tg.txt",
-        "/sdcard/standoff_tg.txt",
-    };
-    std::string paths[4];
-    paths[0] = dir + "standoff_tg.txt";
+    std::string paths[7];
+    // Neutral names first, the old recognisable ones as a fallback for existing installs.
+    paths[0] = dir + "push.txt";
+    paths[1] = dir + "standoff_tg.txt";
     // external files dir: /storage/emulated/0/Android/data/<pkg>/files/
     {
         std::string d = dir;  // /data/data/<pkg>/files/
@@ -80,13 +76,14 @@ void load_file_locked() {
         const std::string suf = "/files/";
         if (d.rfind(key, 0) == 0 && d.size() > key.size() + suf.size() && d.compare(d.size() - suf.size(), suf.size(), suf) == 0) {
             const std::string pkg = d.substr(key.size(), d.size() - key.size() - suf.size());
-            paths[1] = "/storage/emulated/0/Android/data/" + pkg + "/files/standoff_tg.txt";
+            paths[2] = "/storage/emulated/0/Android/data/" + pkg + "/files/push.txt";
+            paths[3] = "/storage/emulated/0/Android/data/" + pkg + "/files/standoff_tg.txt";
         }
     }
-    paths[2] = "/data/local/tmp/standoff_tg.txt";
-    paths[3] = "/sdcard/standoff_tg.txt";
-    (void)candidates;
-    for (int i = 0; i < 4; ++i) {
+    paths[4] = "/data/local/tmp/push.txt";
+    paths[5] = "/data/local/tmp/standoff_tg.txt";
+    paths[6] = "/sdcard/push.txt";
+    for (int i = 0; i < 7; ++i) {
         if (paths[i].empty()) continue;
         std::ifstream f(paths[i]);
         if (!f) continue;

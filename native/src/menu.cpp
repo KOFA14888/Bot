@@ -10,6 +10,8 @@
 #include "config.h"
 #include "econ.h"
 #include "game.h"
+#include "log.h"
+#include "stealth.h"
 #include "imgui.h"
 #include "telegram.h"
 
@@ -167,6 +169,36 @@ void Menu::draw_tab_bot(bool& changed) {
     ImGui::TextWrapped("Бот ходит и стреляет через синтетические касания по реальному HUD, поэтому сначала откалибруй джойстик и кнопку огня. Любое реальное касание вне меню ставит бота на паузу на 1.5 с, а меню — снимает пальцы.");
 }
 
+void Menu::draw_tab_stealth(bool& changed) {
+    (void)changed;
+    ImGui::TextWrapped("Здесь видно, что мод оставляет снаружи, и что из этого можно убрать прямо сейчас.");
+    ImGui::Separator();
+    bool logs = stealth::log_enabled();
+    if (ImGui::Checkbox("Писать в logcat", &logs)) stealth::set_log_enabled(logs);
+    ImGui::TextWrapped("logcat-строки — самый простой признак: тег и текст видны любому, кто читает логи.");
+    ImGui::Separator();
+    if (ImGui::Button("Обновить отчёт", ImVec2(-1.0f, 0.0f))) stealth::refresh_report();
+    if (ImGui::Button("Снять все хуки (мод выключится до перезапуска)", ImVec2(-1.0f, 0.0f))) ImGui::OpenPopup("confirm_unhook");
+    if (ImGui::BeginPopup("confirm_unhook")) {
+        ImGui::TextWrapped("Восстанавливаются оригинальные байты функций и снимается оверлей. Игра продолжит работать без мода до следующего запуска.");
+        if (ImGui::Button("Да, снять")) {
+            const bool ok = stealth::drop_hooks();
+            stealth::set_log_enabled(stealth::log_enabled());
+            if (!ok) LOGW("stealth: drop_hooks failed (callback missing?)");
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Отмена")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (stealth::hooks_dropped()) ImGui::TextDisabled("Хуки сняты — перезапусти игру, чтобы вернуть мод.");
+    ImGui::Separator();
+    ImGui::TextWrapped("%s", stealth::report().c_str());
+    ImGui::Separator();
+    ImGui::TextWrapped("Со стороны деплоя: случайное имя библиотеки и восстановление libmain.so после запуска — "
+                       "флаги --lib-name и --cleanup-after N у injector/deploy_adb.py.");
+}
+
 void Menu::draw_tab_buy(bool& changed) {
     changed |= ImGui::Checkbox("Авто-закупка включена", &g_cfg.buy);
     if (ImGui::SliderInt("Интервал цикла, мс", &g_cfg.buy_interval_ms, 500, 10000)) changed = true;
@@ -312,6 +344,10 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
             }
             if (ImGui::BeginTabItem("Авто-закупка")) {
                 draw_tab_buy(changed);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Скрытность")) {
+                draw_tab_stealth(changed);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Telegram")) {

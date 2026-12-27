@@ -72,7 +72,11 @@ extern Config g_cfg;
 
 std::string own_dir();
 std::string own_file(const char* name);
-inline std::string config_file_path() { return own_file("standoff.cfg"); }
+// Neutral names on purpose: "standoff.cfg" / "standoff_tg.txt" were a trivial name-based fingerprint in the app's
+// private directory. The old names are still read so existing installs keep their settings.
+constexpr const char* kConfigName = "gpm.dat";
+constexpr const char* kConfigNameLegacy = "standoff.cfg";
+inline std::string config_file_path() { return own_file(kConfigName); }
 void config_load();
 void config_save();
 void config_mark_dirty();

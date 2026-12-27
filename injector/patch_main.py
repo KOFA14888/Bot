@@ -7,8 +7,16 @@ Approach (no extra dependencies, pure struct patching):
   * the DT_RELACOUNT dynamic entry is replaced with DT_INIT pointing at the stub (the reloc-count hint is only
     an optimisation for the linker, dropping it is harmless).
 
-Usage: python patch_main.py [src_libmain.so] [out_libmain.so]
-Defaults: work/libmain.so -> dist/libmain.so
+Usage: python patch_main.py [src_libmain.so] [out_libmain.so] [--lib-name NAME]
+Defaults: work/libmain.so -> dist/libmain.so, payload name "libstandoff.so"
+
+--lib-name changes the string the loader stub passes to dlopen. A randomised name removes the single most obvious
+name-based signature ("libstandoff.so" in the native lib dir and in /proc/self/maps); the injector app generates a
+random one per deploy.
+
+Segment placement is computed, not hardcoded: the stub goes to a fresh page-aligned vaddr above the last PT_LOAD and
+a file offset aligned to 16 KB, so it works for any libmain.so size (the previous fixed NEW_VA=0x10000 collided with
+anything whose load_end exceeded 64 KB).
 """
 import pathlib
 import struct
@@ -18,11 +26,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SRC = ROOT / "work" / "libmain.so"
 DEFAULT_OUT = ROOT / "dist" / "libmain.so"
 
-NEW_OFF = 0x4000
-NEW_VA = 0x10000
-NEW_ALIGN = 0x4000
+PAGE_ALIGN = 0x4000          # 16 KB: required by Android 15+ devices and harmless below that
+NEW_VA_FLOOR = 0x10000       # keep clear of the null page / linker reserved area
 RTLD_NOW = 2
-PAYLOAD_LIB = b"libstandoff.so\x00"
+DEFAULT_LIB = "libstandoff.so"
 
 PT_LOAD, PT_DYNAMIC, PT_NOTE = 1, 2, 4
 PF_R, PF_X = 4, 1
@@ -127,7 +134,7 @@ def find_dlopen_plt(d, phdrs, secs):
     raise AssertionError(f"could not locate dlopen@plt (GOT slot {got_slots[idx]:#x})")
 
 
-def build_stub(dlopen_plt, stub_va):
+def build_stub(dlopen_plt, stub_va, payload_lib: bytes):
     insns = []
     insns.append(0xA9BF7BFD)  # stp x29, x30, [sp, #-16]!
     insns.append(0x910003FD)  # mov x29, sp
@@ -137,27 +144,39 @@ def build_stub(dlopen_plt, stub_va):
     insns.append(ar_bl(stub_va + 4 * 4, dlopen_plt))  # bl dlopen@plt        (insn index 4)
     insns.append(0xA8C17BFD)  # ldp x29, x30, [sp], #16
     insns.append(0xD65F03C0)  # ret
-    code = b"".join(struct.pack("<I", w) for w in insns) + PAYLOAD_LIB
+    code = b"".join(struct.pack("<I", w) for w in insns) + payload_lib
+    if len(code) > PAGE_ALIGN:
+        raise AssertionError("payload name too long for one page")
     return code
 
 
-def patch(src: pathlib.Path, out: pathlib.Path) -> None:
+def choose_placement(phdrs, file_size: int) -> tuple[int, int]:
+    """Returns (file_offset, vaddr) for the new segment: page aligned above everything currently mapped/loaded."""
+    load_end = max(p["va"] + p["ms"] for p in phdrs if p["type"] == PT_LOAD)
+    va = max(NEW_VA_FLOOR, (load_end + PAGE_ALIGN - 1) // PAGE_ALIGN * PAGE_ALIGN)
+    off = max(file_size, PAGE_ALIGN)
+    off = (off + PAGE_ALIGN - 1) // PAGE_ALIGN * PAGE_ALIGN
+    # p_offset and p_vaddr must be congruent modulo the page size; both are page aligned here.
+    assert va % PAGE_ALIGN == off % PAGE_ALIGN, "segment offset/vaddr are not congruent"
+    return off, va
+
+
+def patch(src: pathlib.Path, out: pathlib.Path, lib_name: str = DEFAULT_LIB) -> None:
     d = bytearray(src.read_bytes())
     phoff, phentsize, phnum, phdrs = parse_elf(d)
     secs = sections(d)
-    load_end = max(p["va"] + p["ms"] for p in phdrs if p["type"] == PT_LOAD)
-    assert NEW_VA >= (load_end + 0xFFF) & ~0xFFF, f"vaddr collision: load_end={load_end:#x}"
-    assert len(d) <= NEW_OFF, "source file larger than reserved segment offset"
+    new_off, new_va = choose_placement(phdrs, len(d))
+    payload_lib = lib_name.encode() + b"\x00"
 
     note = next((p for p in phdrs if p["type"] == PT_NOTE), None)
     assert note is not None, "no PT_NOTE program header to repurpose"
     # Prefer the first PT_NOTE (Android ident/build-id); either is unused at runtime.
     plt_va, plt_idx, syms = find_dlopen_plt(d, phdrs, secs)
-    stub = build_stub(plt_va, NEW_VA)
+    stub = build_stub(plt_va, new_va, payload_lib)
     note_off = note["off"]
 
     # 1) PT_NOTE -> PT_LOAD(R|X)
-    struct.pack_into("<IIQQQQQQ", d, note["hdr"], PT_LOAD, PF_R | PF_X, NEW_OFF, NEW_VA, NEW_VA, len(stub), len(stub), NEW_ALIGN)
+    struct.pack_into("<IIQQQQQQ", d, note["hdr"], PT_LOAD, PF_R | PF_X, new_off, new_va, new_va, len(stub), len(stub), PAGE_ALIGN)
 
     # 2) DT_RELACOUNT -> DT_INIT
     dyn = next(p for p in phdrs if p["type"] == PT_DYNAMIC)
@@ -169,25 +188,37 @@ def patch(src: pathlib.Path, out: pathlib.Path) -> None:
             break
     assert hit is not None, "DT_RELACOUNT not found"
     old = struct.unpack_from("<QQ", d, hit)
-    struct.pack_into("<QQ", d, hit, DT_INIT, NEW_VA)
+    struct.pack_into("<QQ", d, hit, DT_INIT, new_va)
 
-    # 3) append the stub at NEW_OFF
-    if len(d) < NEW_OFF:
-        d.extend(b"\x00" * (NEW_OFF - len(d)))
+    # 3) append the stub at the chosen offset
+    if len(d) < new_off:
+        d.extend(b"\x00" * (new_off - len(d)))
     d.extend(stub)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(bytes(d))
     print(f"patched {src} -> {out}")
-    print(f"  PT_NOTE phdr[{note['idx']}] off={note_off:#x} -> PT_LOAD off={NEW_OFF:#x} va={NEW_VA:#x} size={len(stub)} align={NEW_ALIGN:#x}")
-    print(f"  dynamic[{(hit - dyn['off']) // 16}] DT_RELACOUNT({old[1]}) -> DT_INIT={NEW_VA:#x}")
+    print(f"  PT_NOTE phdr[{note['idx']}] off={note_off:#x} -> PT_LOAD off={new_off:#x} va={new_va:#x} size={len(stub)} align={PAGE_ALIGN:#x}")
+    print(f"  dynamic[{(hit - dyn['off']) // 16}] DT_RELACOUNT({old[1]}) -> DT_INIT={new_va:#x}")
+    print(f"  payload library name: {lib_name}")
     print(f"  dlopen@plt={plt_va:#x} (rela.plt index {plt_idx})")
     print(f"  new file size {len(d)} ({len(d):#x})")
 
 
 def main():
-    src = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SRC
-    out = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_OUT
-    patch(src, out)
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    lib_name = DEFAULT_LIB
+    for a in sys.argv[1:]:
+        if a.startswith("--lib-name="):
+            lib_name = a.split("=", 1)[1]
+    if "--lib-name" in sys.argv[1:]:
+        idx = sys.argv.index("--lib-name")
+        lib_name = sys.argv[idx + 1]
+        args = [a for a in args if a != lib_name]
+    if not lib_name.endswith(".so"):
+        lib_name += ".so"
+    src = pathlib.Path(args[0]) if args else DEFAULT_SRC
+    out = pathlib.Path(args[1]) if len(args) > 1 else DEFAULT_OUT
+    patch(src, out, lib_name)
 
 
 if __name__ == "__main__":

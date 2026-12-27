@@ -396,7 +396,7 @@ EnemyPick pick_enemy(const std::vector<Entity>& ents, Vec3 fwd, const Vec3& eye,
         const float err = std::acos(dot) * 57.29577951f;
         const float score = e.dist + err * 0.15f;
         if (score >= best_score) continue;
-        if (need_vis && vis_checks < 6) {
+        if (need_vis && vis_checks < 6 && len > 0.6f) {
             ++vis_checks;
             ++g_stats.raycasts;
             if (call_raycast(eye, to * (1.0f / len), len - 0.35f, -1)) continue;
@@ -577,8 +577,11 @@ void bot_tick(uint64_t t, void* lnx, const Vec3& lpos, const Vec3& eye, const Qu
     s.last_enemy_pos = g_last_enemy_pos;
 
     bot::Params bp;
-    bp.move_enabled = g_cfg.bot_move;
-    bp.fire_enabled = g_cfg.bot_fire;
+    // Without a calibrated stick / trigger the synthetic touch cannot hit anything, and pretending to move would make
+    // the stuck detector poison cells for no reason. Calibration is part of "can move".
+    const bool act_ready = actuate::ready();
+    bp.move_enabled = g_cfg.bot_move && act_ready && g_cfg.joy_set;
+    bp.fire_enabled = g_cfg.bot_fire && act_ready && g_cfg.fire_set;
     bp.weapon_tap = g_cfg.bot_tap;
     bp.hunt = g_cfg.bot_hunt;
     bp.move_while_firing = g_cfg.bot_strafe;
@@ -969,10 +972,15 @@ const BotState& bot_state() { return g_bot; }
 const MatchInfo& match() { return g_match; }
 
 void bot_pause(uint32_t ms) {
-    // Called from the touch hook thread. Only the timestamp is published here: the synthetic fingers are released
-    // by the game tick, because all JNI/actuator state belongs to that thread.
-    g_bot_pause_until.store(now_ms() + uint64_t(ms), std::memory_order_relaxed);
-    LOGI("bot: pause requested (%u ms)", ms);
+    // Called from the touch hook thread and from the menu (every frame while it is open). Only the timestamp is
+    // published here: the synthetic fingers are released by the game tick, because all JNI/actuator state belongs to
+    // that thread. The log line fires on the transition only, otherwise it would spam logcat 60x per second.
+    const uint64_t now = now_ms();
+    const uint64_t until = now + uint64_t(ms);
+    const uint64_t cur = g_bot_pause_until.load(std::memory_order_relaxed);
+    const bool already_paused = cur > now;
+    if (until > cur) g_bot_pause_until.store(until, std::memory_order_relaxed);
+    if (!already_paused) LOGI("bot: pause requested (%u ms)", ms);
 }
 
 void bot_reset() {

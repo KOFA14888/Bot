@@ -160,6 +160,7 @@ bool read_chain(int64_t& out) {
 
 void tick(uint64_t now_ms) {
     if (!g_chain.parsed) {
+        g_ready = false;   // a broken/absent chain must never leave the previous balance reported as current
         if (!g_cfg.econ_chain.empty() && now_ms >= g_next_try_ms) {
             g_next_try_ms = now_ms + 5000;
             parse_chain();

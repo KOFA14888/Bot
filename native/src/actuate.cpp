@@ -54,9 +54,16 @@ jfieldID g_pc_size = nullptr;
 Status g_status;
 char g_err[192] = "";
 
+jlong mono_ms();   // defined below, needed by the rate-limited error logger
+
 void set_error(const char* text) {
     std::snprintf(g_err, sizeof g_err, "%s", text ? text : "");
     g_status.error = g_err;
+    // Rate limit: a rejected injection repeats every tick, the log only needs it once every 5 seconds.
+    static jlong last_log = 0;
+    const jlong now = mono_ms();
+    if (now - last_log < 5000) return;
+    last_log = now;
     LOGW("actuate: %s", g_err);
 }
 

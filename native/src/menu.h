@@ -25,6 +25,7 @@ private:
     void draw_tab_esp(bool& changed);
     void draw_tab_aim(bool& changed);
     void draw_tab_bot(bool& changed);
+    void draw_tab_stealth(bool& changed);
     void draw_tab_buy(bool& changed);
     void draw_tab_telegram(bool& changed);
     void draw_tab_info(float fps, uint64_t now_ms);

@@ -28,12 +28,18 @@
 #include "menu.h"
 #include "offsets.h"
 #include "shadowhook.h"
+#include "stealth.h"
 #include "telegram.h"
 #include "touch.h"
 
 namespace {
 
 uintptr_t g_base = 0;
+
+// Hook handles live at namespace scope so the stealth teardown can drop them at runtime.
+void* g_h_swap = nullptr;
+void* g_h_inject = nullptr;
+void* g_h_ndem = nullptr;
 
 void (*orig_ndem)(void*, const void*) = nullptr;
 EGLBoolean (*orig_swap)(EGLDisplay, EGLSurface) = nullptr;
@@ -80,6 +86,28 @@ bool bytes_match(uint32_t rva, const uint8_t* expect, size_t n) {
 bool actuate_sink(JNIEnv* env, jobject thiz, jobject ev, jint flags) {
     if (!orig_inject) return false;
     return orig_inject(env, thiz, ev, flags) == JNI_TRUE;
+}
+
+// Stealth teardown: removes every inline hook and stops synthetic input. The module stays loaded on purpose - the
+// game may still branch through the trampolines that were just restored, and FreeLibrary on a live patch is how you
+// get a crash instead of a clean detach.
+bool unhook_hooks() {
+    bool ok = true;
+    actuate::release_all();
+    if (g_h_inject) {
+        ok = shadowhook_unhook(g_h_inject) == 0 && ok;
+        g_h_inject = nullptr;
+    }
+    if (g_h_ndem) {
+        ok = shadowhook_unhook(g_h_ndem) == 0 && ok;
+        g_h_ndem = nullptr;
+    }
+    if (g_h_swap) {
+        ok = shadowhook_unhook(g_h_swap) == 0 && ok;
+        g_h_swap = nullptr;
+    }
+    LOGI("stealth: unhook result %d", int(ok));
+    return ok;
 }
 
 // Real fingers detected by the touch hook are handled here: HUD calibration first, then the bot safety pause.
@@ -330,19 +358,25 @@ void bootstrap() {
 
     void* egl = dlopen("libEGL.so", RTLD_NOW);
     void* swap = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
-    void* h_swap = swap ? shadowhook_hook_func_addr(swap, reinterpret_cast<void*>(hk_swap), reinterpret_cast<void**>(&orig_swap)) : nullptr;
-    void* h_inject = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kInjectEvent), reinterpret_cast<void*>(hk_inject),
-                                               reinterpret_cast<void**>(&orig_inject));
-    void* h_ndem = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kLnxNdem), reinterpret_cast<void*>(hk_ndem),
-                                             reinterpret_cast<void**>(&orig_ndem));
-    LOGI("hooks: eglSwapBuffers=%p nativeInjectEvent=%p lnx.ndem=%p", h_swap, h_inject, h_ndem);
-    if (!h_swap || !h_inject || !h_ndem) {
+    g_h_swap = swap ? shadowhook_hook_func_addr(swap, reinterpret_cast<void*>(hk_swap), reinterpret_cast<void**>(&orig_swap)) : nullptr;
+    g_h_inject = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kInjectEvent), reinterpret_cast<void*>(hk_inject),
+                                          reinterpret_cast<void**>(&orig_inject));
+    g_h_ndem = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::kLnxNdem), reinterpret_cast<void*>(hk_ndem),
+                                        reinterpret_cast<void**>(&orig_ndem));
+    LOGI("hooks: eglSwapBuffers=%p nativeInjectEvent=%p lnx.ndem=%p", g_h_swap, g_h_inject, g_h_ndem);
+    if (!g_h_swap || !g_h_inject || !g_h_ndem) {
         LOGE("hook installation failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
-        if (h_swap) shadowhook_unhook(h_swap);
-        if (h_inject) shadowhook_unhook(h_inject);
-        if (h_ndem) shadowhook_unhook(h_ndem);
+        if (g_h_swap) shadowhook_unhook(g_h_swap);
+        if (g_h_inject) shadowhook_unhook(g_h_inject);
+        if (g_h_ndem) shadowhook_unhook(g_h_ndem);
+        g_h_swap = g_h_inject = g_h_ndem = nullptr;
         return;
     }
+
+    // Detection-surface bookkeeping: the menu shows it, and the operator decides what to switch off.
+    stealth::set_unhook(&unhook_hooks);
+    stealth::set_hook_info((g_h_swap ? 1 : 0) + (g_h_inject ? 1 : 0) + (g_h_ndem ? 1 : 0), 3);
+    stealth::init();
     // The actuator needs its sink immediately; vm/thiz are filled in by ensure_ready (reflection) or by the first
     // real touch that passes through the hook.
     actuate::set_sink(&actuate_sink);

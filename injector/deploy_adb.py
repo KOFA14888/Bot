@@ -24,7 +24,16 @@ Commands:
   python injector/deploy_adb.py weigh   [--serial 197bae0]
   python injector/deploy_adb.py probe   [--serial ...]        # root type, build identity, lib paths
   python injector/deploy_adb.py dump    [--serial ...]        # pull libunity.so + libmain.so into work/
-  python injector/deploy_adb.py deploy  --temp-root [--force]  # deploy against a session-scoped root
+  python injector/deploy_adb.py deploy  --temp-root [--force]
+  python injector/deploy_adb.py deploy  --lib-name lib1a2b3c4d.so --cleanup-after 25
+  python injector/deploy_adb.py cleanup [--serial ...]        # restore on-disk state while the game keeps running
+
+Hardening flags (see native/src/stealth.h for what they do and do not hide):
+  --lib-name NAME     payload file name, random by default: the loader stub is patched with it, so no fixed string
+                      "libstandoff.so" is left either on disk or in /proc/self/maps;
+  --cleanup-after N   after N seconds of the game running, the original libmain.so is renamed back and the payload is
+                      deleted. The process already has both mapped, so the mod keeps working while the files are
+                      pristine again. The next launch starts without the mod.
 """
 import argparse
 import hashlib
@@ -47,6 +56,7 @@ DEPLOY_SH = r"""#!/system/bin/sh
 PKG=com.axlebolt.standoff2
 T=/data/local/tmp/standoff_deploy
 BK=/data/local/tmp/standoff_backup
+NAME=__PAYLOAD__
 APK=$(pm path $PKG | head -n 1 | sed 's/^package://' | tr -d '\r')
 case "$APK" in
   */base.apk) ;;
@@ -61,15 +71,44 @@ if [ ! -f "$BK/libmain.so.orig" ]; then
 fi
 am force-stop $PKG
 sleep 1
-cat "$T/libstandoff.so" > "$DIR/libstandoff.so" || { echo "ERR: write libstandoff.so failed"; exit 1; }
-cat "$T/libmain.so" > "$DIR/libmain.so" || { echo "ERR: write libmain.so failed"; exit 1; }
-chmod 755 "$DIR/libstandoff.so" "$DIR/libmain.so"
-chown system:system "$DIR/libstandoff.so" "$DIR/libmain.so" 2>/dev/null
-chcon u:object_r:apk_data_file:s0 "$DIR/libstandoff.so" "$DIR/libmain.so" 2>/dev/null
+# temp file + mv: a crash mid-write can never leave a half-written libmain.so behind
+cat "$T/libstandoff.so" > "$DIR/.pl.new" || { echo "ERR: write payload failed"; exit 1; }
+cat "$T/libmain.so" > "$DIR/.lm.new" || { echo "ERR: write libmain failed"; exit 1; }
+chmod 755 "$DIR/.pl.new" "$DIR/.lm.new"
+chown system:system "$DIR/.pl.new" "$DIR/.lm.new" 2>/dev/null
+chcon u:object_r:apk_data_file:s0 "$DIR/.pl.new" "$DIR/.lm.new" 2>/dev/null
+mv -f "$DIR/.pl.new" "$DIR/$NAME"
+mv -f "$DIR/.lm.new" "$DIR/libmain.so"
+echo "$NAME" > "$BK/payload.name"
 sync
 echo "DIR=$DIR"
-ls -laZ "$DIR/libstandoff.so" "$DIR/libmain.so"
-sha256sum "$DIR/libstandoff.so" "$DIR/libmain.so"
+ls -laZ "$DIR/libmain.so" "$DIR/$NAME"
+sha256sum "$DIR/libmain.so" "$DIR/$NAME"
+rm -rf "$T"
+"""
+
+CLEANUP_SH = r"""#!/system/bin/sh
+PKG=com.axlebolt.standoff2
+BK=/data/local/tmp/standoff_backup
+APK=$(pm path $PKG | head -n 1 | sed 's/^package://' | tr -d '\r')
+case "$APK" in
+  */base.apk) ;;
+  *) echo "ERR: unexpected pm path: $APK"; exit 1;;
+esac
+DIR="${APK%/base.apk}/lib/arm64"
+[ -f "$BK/libmain.so.orig" ] || { echo "ERR: no backup"; exit 1; }
+# rename, not overwrite: the running game has libmain.so mapped and must not see its file change underneath
+cp -f "$BK/libmain.so.orig" "$DIR/.lm.new"
+chmod 755 "$DIR/.lm.new"
+chown system:system "$DIR/.lm.new" 2>/dev/null
+chcon u:object_r:apk_data_file:s0 "$DIR/.lm.new" 2>/dev/null
+mv -f "$DIR/.lm.new" "$DIR/libmain.so"
+NAME=$(cat "$BK/payload.name" 2>/dev/null)
+[ -n "$NAME" ] && rm -f "$DIR/$NAME"
+rm -f "$BK/payload.name"
+sync
+ls -laZ "$DIR/libmain.so"
+sha256sum "$BK/libmain.so.orig" "$DIR/libmain.so"
 """
 
 RESTORE_SH = r"""#!/system/bin/sh
@@ -84,8 +123,12 @@ DIR="${APK%/base.apk}/lib/arm64"
 if [ ! -f "$BK/libmain.so.orig" ]; then echo "ERR: no backup at $BK/libmain.so.orig"; exit 1; fi
 am force-stop $PKG
 sleep 1
-cat "$BK/libmain.so.orig" > "$DIR/libmain.so" || { echo "ERR: restore libmain.so failed"; exit 1; }
-rm -f "$DIR/libstandoff.so"
+cp -f "$BK/libmain.so.orig" "$DIR/.lm.new" || { echo "ERR: restore libmain.so failed"; exit 1; }
+chmod 755 "$DIR/.lm.new"
+mv -f "$DIR/.lm.new" "$DIR/libmain.so"
+NAME=$(cat "$BK/payload.name" 2>/dev/null)
+[ -n "$NAME" ] && rm -f "$DIR/$NAME"
+rm -f "$BK/payload.name"
 chmod 755 "$DIR/libmain.so"
 chown system:system "$DIR/libmain.so" 2>/dev/null
 chcon u:object_r:apk_data_file:s0 "$DIR/libmain.so" 2>/dev/null
@@ -312,10 +355,45 @@ def cmd_dump(args):
     print("        python tools/index_dump.py")
 
 
+def prepare_libmain(lib_name: str) -> bool:
+    """Makes dist/libmain.so a loader for `lib_name`, patching work/libmain.so when the original is available."""
+    work_main = ROOT / "work" / "libmain.so"
+    if work_main.exists():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("patch_main", ROOT / "injector" / "patch_main.py")
+        pm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        pm.patch(work_main, LOCAL_MAIN, lib_name)
+        return True
+    if LOCAL_MAIN.exists():
+        if (lib_name + "\0").encode() in LOCAL_MAIN.read_bytes():
+            return True
+        print(f"dist/libmain.so не содержит имени '{lib_name}'.")
+        print(f"  либо положи оригинал в work/libmain.so, либо перепатчи вручную:")
+        print(f"  python injector/patch_main.py work/libmain.so dist/libmain.so --lib-name {lib_name}")
+        return False
+    return False
+
+
+def push_script(adb: Adb, remote_name: str, text: str) -> None:
+    tmp = ROOT / "injector" / ("_remote_" + remote_name)
+    tmp.write_bytes(text.replace("\r\n", "\n").encode())
+    adb.push(tmp, f"{REMOTE_DIR}/{remote_name}")
+    tmp.unlink()
+    adb.run(["shell", f"su -c 'chmod 755 {REMOTE_DIR}/{remote_name}'"], check=True)
+
+
 def cmd_deploy(args):
-    if not LOCAL_MAIN.exists() or not LOCAL_MOD.exists():
-        print("missing dist/libmain.so or dist/libstandoff.so")
+    if not LOCAL_MOD.exists():
+        print("missing dist/libstandoff.so (собери native/build.py)")
         sys.exit(2)
+    payload_name = args.lib_name or ("lib" + __import__("secrets").token_hex(4) + ".so")
+    if not payload_name.endswith(".so"):
+        payload_name += ".so"
+    if not prepare_libmain(payload_name):
+        sys.exit(2)
+
     adb = Adb(args.serial)
     ensure_device(adb)
     root = detect_root(adb)
@@ -328,34 +406,32 @@ def cmd_deploy(args):
             sys.exit(3)
     if args.temp_root:
         print("РЕЖИМ ВРЕМЕННОГО РУТА: всё делается одной сессией su, ничего не устанавливается.")
-        print("  После потери рута игра останется пропатченной. Команда восстановления:")
-        print(f"  python injector/deploy_adb.py --serial {args.serial} restore")
+        print(f"  восстановить: python injector/deploy_adb.py --serial {args.serial} restore")
+    print(f"payload будет установлен как: {payload_name}")
+
     adb.run(["shell", f"mkdir -p {REMOTE_DIR}"], check=True)
     adb.push(LOCAL_MAIN, f"{REMOTE_DIR}/libmain.so")
     adb.push(LOCAL_MOD, f"{REMOTE_DIR}/libstandoff.so")
-    for name, text in (("deploy.sh", DEPLOY_SH), ("restore.sh", RESTORE_SH)):
-        tmp = ROOT / "injector" / ("_remote_" + name)
-        tmp.write_bytes(text.replace("\r\n", "\n").encode())
-        adb.push(tmp, f"{REMOTE_DIR}/{name}")
-        tmp.unlink()
-    adb.run(["shell", f"su -c 'chmod 755 {REMOTE_DIR}/*.sh'"], check=True)
+    push_script(adb, "deploy.sh", DEPLOY_SH.replace("__PAYLOAD__", payload_name))
+    push_script(adb, "restore.sh", RESTORE_SH)
+    push_script(adb, "cleanup.sh", CLEANUP_SH)
 
-    print("deploying via root...")
+    print("deploying via root (temporary file + rename, так что половинчатый libmain.so невозможен)...")
     p = adb.root_sh(f"{REMOTE_DIR}/deploy.sh", timeout=120)
     out = p.stdout + p.stderr
     print(out.rstrip())
-    local_hashes = {"libmain.so": sha256_local(LOCAL_MAIN), "libstandoff.so": sha256_local(LOCAL_MOD)}
+    local_hashes = {"libmain.so": sha256_local(LOCAL_MAIN), payload_name: sha256_local(LOCAL_MOD)}
     remote_hashes = {}
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) == 2 and len(parts[0]) == 64 and parts[1].endswith((".so",)):
+        if len(parts) == 2 and len(parts[0]) == 64 and parts[1].endswith(".so"):
             remote_hashes[pathlib.PurePosixPath(parts[1]).name] = parts[0]
     for name, h in local_hashes.items():
         got = remote_hashes.get(name)
         status = "OK" if got == h else f"MISMATCH (device={got})"
         print(f"  {name}: {h[:16]}... {status}")
         if got != h:
-            print("deploy verification failed")
+            print("deploy verification failed — выполни restore, чтобы вернуть игру в рабочее состояние")
             sys.exit(1)
     if args.no_launch:
         return
@@ -368,7 +444,24 @@ def cmd_deploy(args):
         return
     print("launching", comp[-1])
     adb.run(["shell", "am", "start", "-n", comp[-1]], timeout=30)
+
+    if args.cleanup_after > 0:
+        print(f"жду {args.cleanup_after} с, затем возвращаю оригинальный libmain.so и удаляю payload с диска")
+        print("  (процесс игры уже держит обе библиотеки в памяти, поэтому мод продолжает работать)")
+        __import__("time").sleep(args.cleanup_after)
+        p = adb.root_sh(f"{REMOTE_DIR}/cleanup.sh", timeout=120)
+        print((p.stdout + p.stderr).rstrip())
+        print("  дальше: следующий запуск игры будет без мода; для игры с модом — повтори deploy")
+        return
     wait_logs(adb, args.wait)
+
+
+def cmd_cleanup(args):
+    adb = Adb(args.serial)
+    ensure_device(adb)
+    push_script(adb, "cleanup.sh", CLEANUP_SH)
+    p = adb.root_sh(f"{REMOTE_DIR}/cleanup.sh", timeout=120)
+    print((p.stdout + p.stderr).rstrip())
 
 
 def wait_logs(adb: Adb, seconds: int):
@@ -416,11 +509,16 @@ def main():
     d.add_argument("--wait", type=int, default=40)
     d.add_argument("--temp-root", action="store_true", help="root существует только в текущей сессии adb")
     d.add_argument("--force", action="store_true", help="деплоить даже если сборка не совпадает с offsets.h")
+    d.add_argument("--lib-name", default=None, help="имя payload-библиотеки (по умолчанию случайное)")
+    d.add_argument("--cleanup-after", type=int, default=0,
+                   help="через N секунд вернуть оригинальный libmain.so и удалить payload (мод остаётся в памяти)")
     d.set_defaults(fn=cmd_deploy)
     pr = sub.add_parser("probe")
     pr.set_defaults(fn=cmd_probe)
     du = sub.add_parser("dump")
     du.set_defaults(fn=cmd_dump)
+    cl = sub.add_parser("cleanup")
+    cl.set_defaults(fn=cmd_cleanup)
     r = sub.add_parser("restore")
     r.set_defaults(fn=cmd_restore)
     l = sub.add_parser("logs")
