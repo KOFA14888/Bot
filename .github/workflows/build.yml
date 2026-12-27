@@ -63,11 +63,22 @@ jobs:
 
       - name: patch libmain.so loader
         run: |
-          set -euo pipefail
-          python injector/patch_main.py dist/libstandoff.so dist/libmain.so --lib-name libstandoff.so
-          python injector/verify_stub.py dist/libmain.so libstandoff.so
-          sha256sum dist/libstandoff.so | tee dist/libstandoff.so.sha256
-          sha256sum dist/libmain.so | tee dist/libmain.so.sha256
+          set -o pipefail
+          mkdir -p dist
+          {
+            python injector/patch_main.py dist/libstandoff.so dist/libmain.so --lib-name libstandoff.so
+            python injector/verify_stub.py dist/libmain.so libstandoff.so
+            sha256sum dist/libstandoff.so | tee dist/libstandoff.so.sha256
+            sha256sum dist/libmain.so | tee dist/libmain.so.sha256
+          } 2>&1 | tee dist/patch.log
+
+      # uploaded even when the patch step fails, so a red run is diagnosable without the Actions log endpoint
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diagnostics
+          path: dist/patch.log
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         with:

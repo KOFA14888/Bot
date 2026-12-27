@@ -169,7 +169,9 @@ def patch(src: pathlib.Path, out: pathlib.Path, lib_name: str = DEFAULT_LIB) -> 
     payload_lib = lib_name.encode() + b"\x00"
 
     note = next((p for p in phdrs if p["type"] == PT_NOTE), None)
-    assert note is not None, "no PT_NOTE program header to repurpose"
+    assert note is not None, (
+        "no PT_NOTE program header to repurpose - the library was probably linked with -Wl,--build-id=none; "
+        "rebuild without it (native/build.py does) or patch a library that keeps the build-id note")
     # Prefer the first PT_NOTE (Android ident/build-id); either is unused at runtime.
     plt_va, plt_idx, syms = find_dlopen_plt(d, phdrs, secs)
     stub = build_stub(plt_va, new_va, payload_lib)

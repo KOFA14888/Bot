@@ -184,7 +184,11 @@ def main():
     link = [
         CXX, TARGET, "-shared", "-o", str(out_so)] + [str(o) for o in objs] + [
         "-static-libstdc++", "-Wl,--exclude-libs,ALL", f"-Wl,--version-script={exports}",
-        "-Wl,--gc-sections", "-Wl,--build-id=none", "-Wl,-z,max-page-size=16384", "-Wl,-z,common-page-size=16384",
+        "-Wl,--gc-sections",
+        # keep the build-id note: it gives the file a PT_NOTE program header, which patch_main.py repurposes into the
+        # PT_LOAD that carries the dlopen stub. With --build-id=none there is no PT_NOTE and the loader cannot be
+        # installed without rewriting the program header table.
+        "-Wl,-z,max-page-size=16384", "-Wl,-z,common-page-size=16384",
         "-llog", "-lEGL", "-lGLESv3", "-ldl",
     ]
     print("linking...")
