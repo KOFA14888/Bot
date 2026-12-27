@@ -623,7 +623,14 @@ void bot_tick(uint64_t t, void* lnx, const Vec3& lpos, const Vec3& eye, const Qu
         }
     }
 
-    apply_bot_move(in.want_move, in.move_heading, in.move_power, cam_yaw);
+    // Stick mapping must use the yaw the camera will have *after* this frame's quaternion write, otherwise a sharp
+    // turn makes the bot push the stick in the old direction for one tick and drift off the route.
+    float stick_yaw = cam_yaw;
+    if (dec.write && dec.instant) {
+        const Vec3 dfwd = quat_forward(dec.full);
+        stick_yaw = std::atan2(dfwd.x, dfwd.z);
+    }
+    apply_bot_move(in.want_move, in.move_heading, in.move_power, stick_yaw);
     apply_bot_fire(in.want_fire, in.tap_fire, t);
     if (in.want_fire) g_last_fire_ms = t;
 }
