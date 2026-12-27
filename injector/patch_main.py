@@ -18,6 +18,7 @@ Segment placement is computed, not hardcoded: the stub goes to a fresh page-alig
 a file offset aligned to 16 KB, so it works for any libmain.so size (the previous fixed NEW_VA=0x10000 collided with
 anything whose load_end exceeded 64 KB).
 """
+import argparse
 import pathlib
 import struct
 import sys
@@ -206,22 +207,23 @@ def patch(src: pathlib.Path, out: pathlib.Path, lib_name: str = DEFAULT_LIB) -> 
     print(f"  new file size {len(d)} ({len(d):#x})")
 
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    lib_name = DEFAULT_LIB
-    for a in sys.argv[1:]:
-        if a.startswith("--lib-name="):
-            lib_name = a.split("=", 1)[1]
-    if "--lib-name" in sys.argv[1:]:
-        idx = sys.argv.index("--lib-name")
-        lib_name = sys.argv[idx + 1]
-        args = [a for a in args if a != lib_name]
-    if not lib_name.endswith(".so"):
-        lib_name += ".so"
-    src = pathlib.Path(args[0]) if args else DEFAULT_SRC
-    out = pathlib.Path(args[1]) if len(args) > 1 else DEFAULT_OUT
-    patch(src, out, lib_name)
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Кладёт стаб-загрузчик в libmain.so, чтобы игра сама подгружала payload при старте.",
+        epilog="пример: python injector/patch_main.py work/libmain.so dist/libmain.so --lib-name lib1a2b3c4d.so",
+    )
+    ap.add_argument("src", nargs="?", type=pathlib.Path, default=DEFAULT_SRC, help="оригинальный libmain.so")
+    ap.add_argument("dst", nargs="?", type=pathlib.Path, default=DEFAULT_OUT, help="куда записать патченный файл")
+    ap.add_argument("--lib-name", default=DEFAULT_LIB, help="имя payload-библиотеки, которую грузит стаб")
+    a = ap.parse_args()
+    lib_name = a.lib_name if a.lib_name.endswith(".so") else a.lib_name + ".so"
+    if not a.src.exists():
+        print(f"нет входного файла: {a.src}")
+        print("  положи оригинальный libmain.so (вытащи из base.apk игры) или укажи путь первым аргументом")
+        return 2
+    patch(a.src, a.dst, lib_name)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
