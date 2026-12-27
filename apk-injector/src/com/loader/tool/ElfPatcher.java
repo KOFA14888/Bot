@@ -74,6 +74,10 @@ final class ElfPatcher {
      * @param strategy "auto" or one of {@link #STRATEGIES}
      */
     static Result patch(byte[] src, String libName, String strategy) throws IOException {
+        if (alreadyPatched(src)) {
+            throw new IOException("файл уже пропатчен (DT_INIT указывает на наш стаб). Оригинал нужно брать из base.apk "
+                    + "игры: после успешного деплоя файл на диске - уже патченная версия.");
+        }
         final String[] order = "auto".equals(strategy) ? STRATEGIES : new String[] {strategy};
         final List<String> errors = new ArrayList<>();
         for (String kind : order) {
@@ -287,6 +291,29 @@ final class ElfPatcher {
             if (p[0] == PT_LOAD && va >= p[3] && va < p[3] + p[4]) return p[2] + (va - p[3]);
         }
         throw new IOException("vaddr 0x" + Long.toHexString(va) + " не отображён ни одним PT_LOAD");
+    }
+
+    /** True when DT_INIT already points at a small segment above the null page - i.e. our stub is in this file. */
+    static boolean alreadyPatched(byte[] src) {
+        try {
+            final ByteBuffer d = le(src);
+            final List<long[]> ph = readPhdrs(d, (int) u64(d, 0x20), u16(d, 0x36), u16(d, 0x38));
+            final int dynIdx = indexOf(ph, PT_DYNAMIC);
+            if (dynIdx < 0) return false;
+            long init = 0;
+            final long dynOff = ph.get(dynIdx)[2], dynSize = ph.get(dynIdx)[4];
+            for (int k = 0; k < dynSize / 16; k++) {
+                if (u64(d, (int) dynOff + k * 16) == DT_NULL) break;
+                if (u64(d, (int) dynOff + k * 16) == DT_INIT) init = u64(d, (int) dynOff + k * 16 + 8);
+            }
+            if (init == 0) return false;
+            for (long[] p : ph) {
+                if (p[0] == PT_LOAD && p[3] == init && p[4] <= 0x400 && p[3] >= VA_FLOOR) return true;
+            }
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return false;
     }
 
     /**

@@ -245,8 +245,27 @@ def _apply_slot_stub(d, phdrs, secs, kind, lib_name) -> dict:
                 dyn_entry=hit[1], plt=plt_va, plt_idx=plt_idx)
 
 
+def already_patched(data: bytes) -> bool:
+    """True when DT_INIT already points at a small segment above the null page - our own stub is in this file."""
+    try:
+        d = bytearray(data)
+        _, _, _, phdrs = parse_elf(d)
+        init = dyn_tags(dynamic_entries(d, phdrs)[1]).get(DT_INIT, 0)
+        if not init:
+            return False
+        for p in phdrs:
+            if p["type"] == PT_LOAD and p["va"] == init and p["fs"] <= 0x400 and p["va"] >= NEW_VA_FLOOR:
+                return True
+    except (AssertionError, ValueError, StopIteration):
+        return False
+    return False
+
+
 def patch_bytes(data: bytes, lib_name: str, strategy: str = "auto") -> tuple:
     """Returns (patched_bytes, info). Raises when no strategy fits; the input is never modified."""
+    assert not already_patched(data), (
+        "файл уже пропатчен нашим загрузчиком (DT_INIT указывает на стаб). Бери оригинал из base.apk игры: "
+        "после успешного деплоя файл на диске - это уже патченная версия")
     order = STRATEGIES if strategy == "auto" else (strategy,)
     errors = []
     for kind in order:

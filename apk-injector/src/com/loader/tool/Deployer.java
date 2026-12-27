@@ -71,6 +71,30 @@ final class Deployer {
         }
     }
 
+    /** Extracts lib/arm64/libmain.so from the game's base.apk and writes it to {@code out}. */
+    static byte[] extractOriginal(File apk, File out) throws IOException {
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
+            java.util.zip.ZipEntry found = null;
+            final java.util.Enumeration<? extends java.util.zip.ZipEntry> e = zip.entries();
+            while (e.hasMoreElements()) {
+                final java.util.zip.ZipEntry z = e.nextElement();
+                final String n = z.getName();
+                if (n.endsWith("/libmain.so") && n.startsWith("lib/")) { found = z; break; }
+            }
+            if (found == null) throw new IOException("в base.apk нет lib/*/libmain.so");
+            try (InputStream in = zip.getInputStream(found)) {
+                final byte[] data = readAll(in);
+                if (data.length < 64 || data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') {
+                    throw new IOException("libmain.so внутри APK не ELF");
+                }
+                try (OutputStream os = new FileOutputStream(out)) {
+                    os.write(data);
+                }
+                return data;
+            }
+        }
+    }
+
     /**
      * Copies the game's libmain.so to shared storage, so a patch that does not fit this build can be diagnosed on a PC
      * instead of guessing from screenshots.
@@ -104,9 +128,16 @@ final class Deployer {
             final File cache = ctx.getCacheDir();
             final File orig = new File(cache, "libmain.orig.so");
             final File patched = new File(cache, "libmain.patched.so");
+            final File apkCopy = new File(cache, "base.apk");
             final int uid = android.os.Process.myUid();
 
-            // 1) copy the game's libmain.so into our cache (root can write there, the app can read it)
+            // 1) root hands us the game's own base.apk; the *pristine* libmain.so is taken from it.
+            //
+            // Taking the original from the file system instead is how the previous build broke: after a successful
+            // deploy the file on disk is patched, so a re-deploy would patch a patched library (DT_RELACOUNT already
+            // spent) and any backup made at that moment would contain the patched file too - a poisoned backup that
+            // also breaks "restore original". base.apk is the only trustworthy source, and it also heals an already
+            // poisoned backup on the device.
             final String prep = String.join("\n",
                     "set -e",
                     "PKG=" + PKG,
@@ -114,20 +145,9 @@ final class Deployer {
                     "DIR=\"${APK%/base.apk}/lib/arm64\"",
                     "[ -f \"$DIR/libmain.so\" ] || { echo 'ERR: нет libmain.so'; exit 1; }",
                     "mkdir -p " + BACKUP,
-                    // Always patch a pristine copy: after a first deploy the file on disk is *patched*, and patching it
-                    // again would fail (DT_RELACOUNT is already spent) or, worse, compile a second stub into it. The
-                    // backup made by the first deploy is the original.
-                    "if [ -f " + BACKUP + "/libmain.so.orig ]; then",
-                    "  cp -f " + BACKUP + "/libmain.so.orig '" + orig.getAbsolutePath() + "';",
-                    "  echo 'источник: бэкап оригинала';",
-                    "else",
-                    "  cp -p \"$DIR/libmain.so\" " + BACKUP + "/libmain.so.orig;",
-                    "  cp -f \"$DIR/libmain.so\" '" + orig.getAbsolutePath() + "';",
-                    "  echo 'источник: файл игры (первый деплой)';",
-                    "fi",
-                    "chmod 644 '" + orig.getAbsolutePath() + "'",
-                    "chown " + uid + ":" + uid + " '" + orig.getAbsolutePath() + "'",
                     "echo \"DIR=$DIR\"",
+                    "echo \"APK=$APK\"",
+                    "echo \"SIZE_APK=$(stat -c %s \"$APK\")\"",
                     "echo \"UNITY_SIZE=$(stat -c %s \"$DIR/libunity.so\" 2>/dev/null || echo 0)\"");
             final String prepOut = runRoot(prep);
             log.append(prepOut).append('\n');
@@ -135,14 +155,45 @@ final class Deployer {
             for (String line : prepOut.split("\n")) {
                 if (line.startsWith("DIR=")) dir = line.substring(4).trim();
             }
-            if (dir == null || !orig.isFile()) {
+            if (dir == null) {
                 res.ok = false;
-                res.log = log.append("не удалось прочитать libmain.so (root?)").toString();
+                res.log = log.append("не удалось найти lib dir игры (root?)").toString();
                 return res;
             }
 
-            // 2) patch in-process; the patcher picks whichever injection strategy this libmain.so supports
-            final byte[] src = readAll(orig);
+            // 2) pull libmain.so straight out of base.apk (no unzip binary on the device, no 1 GB copy when the app
+            //    may open its own APK - it usually can, base.apk is world readable; the root copy is only a fallback)
+            String apkPath = null;
+            for (String line : prepOut.split("\n")) {
+                if (line.startsWith("APK=")) apkPath = line.substring(4).trim();
+            }
+            byte[] origBytes;
+            try {
+                if (apkPath == null) throw new IOException("путь к base.apk не получен");
+                origBytes = extractOriginal(new File(apkPath), orig);
+            } catch (IOException direct) {
+                log.append("base.apk напрямую не читается (").append(direct.getMessage()).append("), копирую через root\n");
+                runRoot(String.join("\n",
+                        "set -e",
+                        "cp -f '" + (apkPath == null ? "" : apkPath) + "' '" + apkCopy.getAbsolutePath() + "'",
+                        "chmod 644 '" + apkCopy.getAbsolutePath() + "'",
+                        "chown " + uid + ":" + uid + " '" + apkCopy.getAbsolutePath() + "'"));
+                origBytes = extractOriginal(apkCopy, orig);
+                runRoot("rm -f '" + apkCopy.getAbsolutePath() + "'");
+            }
+            log.append("оригинал из base.apk: ").append(origBytes.length).append(" байт, sha256 ")
+               .append(sha256(origBytes), 0, 16).append("...\n");
+
+            // 3) refresh the on-device backup with that pristine copy, so restore is always correct
+            final String refreshBackup = String.join("\n",
+                    "set -e",
+                    "cp -f '" + orig.getAbsolutePath() + "' " + BACKUP + "/libmain.so.orig",
+                    "chmod 600 " + BACKUP + "/libmain.so.orig",
+                    "echo \"backup sha256: $(sha256sum " + BACKUP + "/libmain.so.orig | cut -d' ' -f1)\"");
+            log.append(runRoot(refreshBackup)).append('\n');
+
+            // 4) patch in-process; the patcher picks whichever injection strategy this libmain.so supports
+            final byte[] src = origBytes;
             ElfPatcher.Result pr;
             try {
                 pr = ElfPatcher.patch(src, payloadName, "auto");
@@ -152,7 +203,8 @@ final class Deployer {
                 res.log = log.append("патч не удался: ").append(e.getMessage()).append('\n')
                         .append("--- разбор файла (пришли скриншот, если снова не выйдет) ---\n")
                         .append(ElfPatcher.describe(src)).append('\n')
-                        .append("файл для диагностики: сохрани кнопкой «Сохранить libmain.so на карту»").toString();
+                        .append("оригинал взят из base.apk, поэтому файл точно не пропатчен — дело в структуре самой\n")
+                        .append("библиотеки; кнопка «Сохранить libmain.so на карту» выложит текущий файл игры").toString();
                 return res;
             }
             try (OutputStream os = new FileOutputStream(patched)) {
@@ -160,12 +212,15 @@ final class Deployer {
             }
             log.append("патч: ").append(pr.detail).append('\n');
 
-            // 3) install: temp file + mv, never a partially written libmain.so
+            // 5) install: temp file + mv, never a partially written libmain.so
             final String install = String.join("\n",
                     "set -e",
                     "DIR='" + dir + "'",
                     "am force-stop " + PKG,
                     "sleep 1",
+                    // a payload from an earlier deploy has a different random name; remove it so only one stays
+                    "OLD=$(cat " + BACKUP + "/payload.name 2>/dev/null)",
+                    "[ -n \"$OLD\" ] && [ \"$OLD\" != \"" + payloadName + "\" ] && rm -f \"$DIR/$OLD\"",
                     "cp -f '" + patched.getAbsolutePath() + "' \"$DIR/.lm.new\"",
                     "cp -f '" + payload.getAbsolutePath() + "' \"$DIR/.pl.new\"",
                     "chmod 755 \"$DIR/.lm.new\" \"$DIR/.pl.new\"",
@@ -175,7 +230,7 @@ final class Deployer {
                     "mv -f \"$DIR/.lm.new\" \"$DIR/libmain.so\"",
                     "sync",
                     "echo '" + payloadName + "' > " + BACKUP + "/payload.name",
-                    "rm -f '" + orig.getAbsolutePath() + "' '" + patched.getAbsolutePath() + "'",
+                    "rm -f '" + orig.getAbsolutePath() + "' '" + patched.getAbsolutePath() + "' '" + apkCopy.getAbsolutePath() + "'",
                     "echo '== device hashes'",
                     "sha256sum \"$DIR/libmain.so\" \"$DIR/" + payloadName + "\"");
             final String instOut = runRoot(install);
@@ -219,7 +274,13 @@ final class Deployer {
      * <p>Ends with a verdict instead of "probably fine": the on-disk hash must equal the backup, the payload file must
      * be gone, and if the game is running its maps are checked to show whether the mod is still loaded.
      */
-    static String cleanup(boolean forceStop) {
+    static String cleanup(Context ctx, boolean forceStop) {
+        String payloadSha = "";
+        try {
+            payloadSha = sha256(readAll(ctx.getAssets().open(PAYLOAD_ASSET)));
+        } catch (IOException ignored) {
+            // no payload in the APK: the hash check is simply skipped, the recorded name still applies
+        }
         final String script = String.join("\n",
                 "PKG=" + PKG,
                 "APK=$(pm path $PKG | head -n 1 | sed 's/^package://' | tr -d '\\r')",
@@ -228,12 +289,21 @@ final class Deployer {
                 "[ -f \"$BK/libmain.so.orig\" ] || { echo 'ERR: нет бэкапа'; exit 1; }",
                 forceStop ? "am force-stop $PKG; sleep 1" : "true",
                 "NAME=$(cat \"$BK/payload.name\" 2>/dev/null)",
+                // The recorded name can be lost (or wrong after a failed run), so the payload is also identified by
+                // its own hash: nothing of the game has the same sha256, so this can only ever remove our file.
+                "PAY='" + payloadSha + "'",
                 "cp -f \"$BK/libmain.so.orig\" \"$DIR/.lm.new\"",
                 "chmod 755 \"$DIR/.lm.new\"",
                 "chown system:system \"$DIR/.lm.new\" 2>/dev/null || true",
                 "chcon u:object_r:apk_data_file:s0 \"$DIR/.lm.new\" 2>/dev/null || true",
                 "mv -f \"$DIR/.lm.new\" \"$DIR/libmain.so\"",
                 "[ -n \"$NAME\" ] && rm -f \"$DIR/$NAME\"",
+                "if [ -n \"$PAY\" ]; then",
+                "  for f in \"$DIR\"/lib*.so; do",
+                "    [ -e \"$f\" ] || continue",
+                "    if [ \"$(sha256sum \"$f\" | cut -d' ' -f1)\" = \"$PAY\" ]; then rm -f \"$f\"; echo \"удалён payload: $f\"; fi",
+                "  done",
+                "fi",
                 "rm -f \"$BK/payload.name\"",
                 "sync",
                 "echo '== файлы'",
@@ -293,12 +363,20 @@ final class Deployer {
 
     private static byte[] readAll(File f) throws IOException {
         try (InputStream in = new FileInputStream(f)) {
-            final ByteArrayOutputStream buf = new ByteArrayOutputStream((int) Math.max(1, f.length()));
-            final byte[] b = new byte[1 << 16];
-            int n;
-            while ((n = in.read(b)) > 0) buf.write(b, 0, n);
-            return buf.toByteArray();
+            return readAll(in, (int) Math.max(1, f.length()));
         }
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        return readAll(in, 1 << 16);
+    }
+
+    private static byte[] readAll(InputStream in, int hint) throws IOException {
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(hint);
+        final byte[] b = new byte[1 << 16];
+        int n;
+        while ((n = in.read(b)) > 0) buf.write(b, 0, n);
+        return buf.toByteArray();
     }
 
     static String sha256(byte[] data) {

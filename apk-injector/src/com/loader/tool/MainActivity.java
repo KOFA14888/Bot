@@ -63,15 +63,15 @@ public final class MainActivity extends Activity {
             if (cleanup.isChecked()) {
                 // Same trick as deploy_adb.py --cleanup-after: the running process keeps both libraries mapped, so
                 // the on-disk state can be restored while the mod stays active.
-                ui.postDelayed(() -> new Thread(() -> append(Deployer.cleanup(false))).start(), CLEANUP_DELAY_SEC * 1000L);
+                ui.postDelayed(() -> new Thread(() -> append(Deployer.cleanup(MainActivity.this, false))).start(), CLEANUP_DELAY_SEC * 1000L);
                 return "мод установлен (" + payloadName + "), игра запускается; через " + CLEANUP_DELAY_SEC
                         + " с файлы на диске вернутся к оригиналу";
             }
             return "мод установлен (" + payloadName + "), игра запускается";
         })));
 
-        root.addView(button("Восстановить оригинал", v -> run(() -> Deployer.cleanup(true))));
-        root.addView(button("Снять следы (игра работает)", v -> run(() -> Deployer.cleanup(false))));
+        root.addView(button("Восстановить оригинал", v -> run(() -> Deployer.cleanup(v.getContext(), true))));
+        root.addView(button("Снять следы (игра работает)", v -> run(() -> Deployer.cleanup(v.getContext(), false))));
 
         final ScrollView scroll = new ScrollView(this);
         out = new TextView(this);
