@@ -66,9 +66,12 @@ def check(path: pathlib.Path, lib_name: str) -> int:
     elf = Elf(path.read_bytes())
     problems = []
 
-    stub = [p for p in elf.phdrs if p["type"] == PT_LOAD and p["va"] >= 0x10000 and p["filesz"] < 0x1000]
+    init = [v for t, v in elf.dynamic() if t == DT_INIT]
+    # the stub is the PT_LOAD that starts exactly at DT_INIT: several small PT_LOADs can exist, and picking one by size
+    # alone is how a green check can turn into a crash on device
+    stub = [p for p in elf.phdrs if p["type"] == PT_LOAD and init and p["va"] == init[0]]
     if not stub:
-        print("FAIL: нет отдельного PT_LOAD под стаб")
+        print("FAIL: нет PT_LOAD, начинающегося ровно с DT_INIT" if init else "FAIL: нет DT_INIT")
         return 1
     s = stub[0]
     print(f"stub PT_LOAD: va=0x{s['va']:x} off=0x{s['off']:x} size={s['filesz']} align=0x{s['align']:x}")
@@ -79,23 +82,21 @@ def check(path: pathlib.Path, lib_name: str) -> int:
     virt = s["va"] - (s["off"] % s["align"]) if s["align"] else s["va"]
     if virt % 0x4000:
         problems.append(f"p_vaddr не 16K-выровнен (vaddr mod 16K = 0x{virt % 0x4000:x})")
+    if s["va"] < 0x10000:
+        problems.append(f"сегмент стаба по 0x{s['va']:x} пересекается с защищённой областью 0..0x10000")
+    if s["filesz"] > 0x400:
+        problems.append(f"сегмент стаба неожиданно большой ({s['filesz']} байт)")
     for p in elf.phdrs:
-        if p is s:
+        if p is s or p["type"] != PT_LOAD:
             continue
-        if p["type"] == PT_LOAD and s["va"] < p["va"] + p["memsz"] and p["va"] < s["va"] + s["memsz"]:
+        if s["va"] < p["va"] + p["memsz"] and p["va"] < s["va"] + s["memsz"]:
             problems.append(f"сегмент стаба пересекается с PT_LOAD va=0x{p['va']:x}")
 
     note_left = [p for p in elf.phdrs if p["type"] == PT_NOTE]
     if note_left:
         problems.append(f"остался PT_NOTE ({len(note_left)}), стаб его не занял")
 
-    init = [v for t, v in elf.dynamic() if t == DT_INIT]
-    if not init:
-        problems.append("нет DT_INIT - стаб не вызовется")
-    elif init[0] != s["va"]:
-        problems.append(f"DT_INIT=0x{init[0]:x}, а стаб по 0x{s['va']:x}")
-    else:
-        print(f"DT_INIT=0x{init[0]:x} -> стаб")
+    print(f"DT_INIT=0x{init[0]:x} -> стаб")
 
     try:
         # the stub is a normal function with a prologue, so the adr/bl pair is not necessarily at offset 0: scan the
