@@ -21,6 +21,13 @@ public:
     float toggle_x = 0, toggle_y = 0, toggle_r = 0;
     bool toggle_visible = false;
 
+    // Section navigation. The tab bar alone is not usable on a phone: seven tabs with finger-sized padding do not fit
+    // into the window, ImGui clips the bar and hides the rest behind scroll arrows that are too small to hit - which is
+    // exactly the "can't open the tabs at the top" report. section/force_section drive the combo + arrows and the tab
+    // bar in lockstep, so every section is always reachable.
+    int section = 0;
+    int force_section = -1;
+
 private:
     void draw_tab_esp(bool& changed);
     void draw_tab_aim(bool& changed);

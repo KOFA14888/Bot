@@ -318,8 +318,8 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
         scale_style_for(disp_h);
     }
 
-    const float win_w = std::clamp(disp_w * 0.42f, 540.0f, 900.0f);
-    const float win_h = std::clamp(disp_h * 0.80f, 440.0f, 760.0f);
+    const float win_w = std::clamp(std::min(disp_w * 0.92f, disp_h * 0.62f), 520.0f, 1180.0f);
+    const float win_h = std::clamp(disp_h * 0.82f, 440.0f, 900.0f);
     const ImVec2 pos((disp_w - win_w) * 0.5f, (disp_h - win_h) * 0.5f);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(win_w, win_h), ImGuiCond_Always);
@@ -327,39 +327,83 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
                                    ImGuiWindowFlags_NoBringToFrontOnFocus;
     bool changed = false;
     if (ImGui::Begin("Standoff 2 · 1.2.0", &open, flags)) {
+        // Section picker: two large arrows + a combo with every section. This is the reliable path on a phone; the tab
+        // bar underneath mirrors the same selection for anyone who wants it.
+        static const char* k_labels[] = {"ESP", "Аим", "Бот", "Закуп", "Скрыт", "TG", "Инфо"};
+        static const char* k_full[] = {"ESP / Радар", "Aimbot", "Бот", "Авто-закупка", "Скрытность", "Telegram", "Инфо"};
+        constexpr int k_count = 7;
+
         ImGui::TextDisabled("Внутренний мод: ESP · Aimbot · Auto-buy · Telegram");
         ImGui::Separator();
-        if (ImGui::BeginTabBar("main_tabs", ImGuiTabBarFlags_None)) {
-            if (ImGui::BeginTabItem("ESP / Радар")) {
+
+        const float nav_h = ImGui::GetFrameHeight();
+        const float arrow_w = nav_h * 1.3f;
+        if (ImGui::Button("<", ImVec2(arrow_w, nav_h))) {
+            section = (section + k_count - 1) % k_count;
+            force_section = section;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(">", ImVec2(arrow_w, nav_h))) {
+            section = (section + 1) % k_count;
+            force_section = section;
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##section", k_full[section])) {
+            for (int i = 0; i < k_count; ++i) {
+                if (ImGui::Selectable(k_full[i], i == section)) {
+                    section = i;
+                    force_section = i;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Separator();
+
+        const auto tab_flags = [&](int i) {
+            return force_section == i ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        };
+        // FittingPolicyResizeDown keeps every tab inside the bar (they shrink) instead of clipping them away, and the
+        // labels are short so shrinking never hides the text completely.
+        if (ImGui::BeginTabBar("main_tabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) {
+            if (ImGui::BeginTabItem(k_labels[0], nullptr, tab_flags(0))) {
+                section = 0;
                 draw_tab_esp(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Aimbot")) {
+            if (ImGui::BeginTabItem(k_labels[1], nullptr, tab_flags(1))) {
+                section = 1;
                 draw_tab_aim(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Бот")) {
+            if (ImGui::BeginTabItem(k_labels[2], nullptr, tab_flags(2))) {
+                section = 2;
                 draw_tab_bot(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Авто-закупка")) {
+            if (ImGui::BeginTabItem(k_labels[3], nullptr, tab_flags(3))) {
+                section = 3;
                 draw_tab_buy(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Скрытность")) {
+            if (ImGui::BeginTabItem(k_labels[4], nullptr, tab_flags(4))) {
+                section = 4;
                 draw_tab_stealth(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Telegram")) {
+            if (ImGui::BeginTabItem(k_labels[5], nullptr, tab_flags(5))) {
+                section = 5;
                 draw_tab_telegram(changed);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Инфо")) {
+            if (ImGui::BeginTabItem(k_labels[6], nullptr, tab_flags(6))) {
+                section = 6;
                 draw_tab_info(fps, now_ms);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
         }
+        force_section = -1;
     }
     const ImVec2 wpos = ImGui::GetWindowPos();
     const ImVec2 wsize = ImGui::GetWindowSize();

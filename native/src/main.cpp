@@ -234,17 +234,34 @@ void render_overlay(EGLDisplay d, EGLSurface s) {
     io.DisplaySize = ImVec2(float(w), float(h));
     io.DeltaTime = dt;
 
+    // A short tap can deliver MotionEvent DOWN and UP inside one frame. ImGui resolves hover and clicks per frame, so
+    // applying both at once (and then moving the pointer away) makes the tap land nowhere: the widget is never hovered
+    // while the button is down. That is why the top tab row felt dead. The UP is therefore deferred to the next frame,
+    // which costs 1 frame of latency and makes every tap consistent.
+    static bool pending_up = false;
+    static float pending_up_x = 0.0f, pending_up_y = 0.0f;
+    if (pending_up) {
+        io.AddMousePosEvent(pending_up_x, pending_up_y);
+        io.AddMouseButtonEvent(0, false);
+        pending_up = false;
+    }
+
     for (const touch::Event& e : touch::g_touch.drain()) {
         if (e.kind == touch::Event::Toggle) {
             menu::g_menu.toggle();
-            if (menu::g_menu.open) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            pending_up = false;
+            io.AddMouseButtonEvent(0, false);
+            if (!menu::g_menu.open) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);  // no stale hover on the game HUD
             continue;
         }
         io.AddMousePosEvent(e.x, e.y);
-        if (e.kind == touch::Event::Down) io.AddMouseButtonEvent(0, true);
-        else if (e.kind == touch::Event::Up) {
-            io.AddMouseButtonEvent(0, false);
-            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        if (e.kind == touch::Event::Down) {
+            io.AddMouseButtonEvent(0, true);
+        } else if (e.kind == touch::Event::Up) {
+            // keep the button down for the rest of this frame; the release lands at the top of the next one
+            pending_up = true;
+            pending_up_x = e.x;
+            pending_up_y = e.y;
         }
     }
 
