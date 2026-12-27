@@ -128,7 +128,8 @@ jobs:
           set -euo pipefail
           chmod +x apk-injector/build_apk.sh
           bash apk-injector/build_apk.sh
-          sha256sum apk-injector/dist/loader.apk | tee dist/loader.apk.sha256
+          cp -f apk-injector/dist/loader.apk dist/loader.apk
+          sha256sum dist/loader.apk | tee dist/loader.apk.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -142,9 +143,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
+          shopt -s nullglob
           {
             tag="${GITHUB_REF_NAME}"
-            echo "token identity: $(gh api user -q .login 2>&1 || true)"
+            echo "repo: $(gh api "repos/$GITHUB_REPOSITORY" -q .full_name 2>&1 || true)"
+            ls -l dist
             notes="libstandoff.so + пропатченный libmain.so + loader.apk для Standoff 2 1.2.0 (arm64).
           Установка через APK: adb install -r loader.apk, открыть Loader, «Проверить устройство» -> «Установить мод».
           Установка без APK: python injector/deploy_adb.py deploy --temp-root
