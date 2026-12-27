@@ -153,6 +153,11 @@ jobs:
           set -e
           cp -f apk-injector/dist/loader.apk dist/loader.apk
           sha256sum dist/loader.apk | tee dist/loader.apk.sha256
+          echo "::warning::loader.apk: $(stat -c %s dist/loader.apk) байт, sha256 $(sha256sum dist/loader.apk | cut -d' ' -f1)"
+          for marker in "Забрать отчёт" "Установить мод" "repatch"; do
+            n=$(grep -a -o -F -- "$marker" dist/loader.apk | wc -l)
+            echo "::warning::маркер «$marker» в loader.apk: $n"
+          done
 
       # Proves the Java port and the Python reference produce the same bytes, on two inputs: a library that has a
       # PT_NOTE (our own payload) and one that does not (which is the situation the device reported for the real
