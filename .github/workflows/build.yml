@@ -74,6 +74,23 @@ jobs:
 
       # The Actions log/artifact endpoints are not reachable from every tooling setup, but annotations are always on
       # api.github.com: on failure the tail of the patch log is republished as error annotations.
+      # Proof that the shipped file is a real aarch64 build of *this* source: the annotations below are visible in the
+      # run page (and through the API) without downloading the artifact.
+      - name: verify the built library
+        run: |
+          set -uo pipefail
+          echo "== files"
+          ls -l dist
+          sha256sum dist/libstandoff.so dist/libmain.so | tee dist/libstandoff.so.sha256
+          file dist/libstandoff.so || true
+          machine=$(readelf -h dist/libstandoff.so | awk '/Machine/{print $2, $3}')
+          echo "::warning::ELF: ${machine:-?}, размер $(stat -c %s dist/libstandoff.so) байт, sha256 $(sha256sum dist/libstandoff.so | cut -d' ' -f1)"
+          for marker in standoff_report.txt aim_effect "camera probe" "Диаг" "Отправить отчёт"; do
+            n=$(grep -a -o -F -- "$marker" dist/libstandoff.so | wc -l)
+            echo "::warning::маркер «$marker» в бинарнике: $n"
+          done
+          echo "::warning::PT_LOAD сегментов: $(readelf -l dist/libstandoff.so | grep -c LOAD)"
+
       - name: diagnostics
         if: failure()
         run: |
