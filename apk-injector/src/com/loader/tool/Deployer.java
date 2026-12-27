@@ -289,14 +289,21 @@ final class Deployer {
         } catch (IOException direct) {
             log.append("APK ").append(apk.getName()).append(" напрямую не читается (").append(direct.getMessage())
                .append("), копирую через root\n");
-            runRoot(String.join("\n",
-                    "cp -f '" + apk.getAbsolutePath() + "' '" + apkCopy.getAbsolutePath() + "'",
-                    "chmod 644 '" + apkCopy.getAbsolutePath() + "'",
-                    "chown " + uid + ":" + uid + " '" + apkCopy.getAbsolutePath() + "'"));
             try {
+                runRoot(String.join("\n",
+                        "cp -f '" + apk.getAbsolutePath() + "' '" + apkCopy.getAbsolutePath() + "'",
+                        "chmod 644 '" + apkCopy.getAbsolutePath() + "'",
+                        "chown " + uid + ":" + uid + " '" + apkCopy.getAbsolutePath() + "'"));
                 collectLibmain(apkCopy, out);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("root прерван");
             } finally {
-                runRoot("rm -f '" + apkCopy.getAbsolutePath() + "'");
+                try {
+                    runRoot("rm -f '" + apkCopy.getAbsolutePath() + "'");
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
             }
             return out;
         }

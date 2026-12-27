@@ -125,9 +125,15 @@ jobs:
           ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
           PAYLOAD: ${{ github.workspace }}/dist/libstandoff.so
         run: |
-          set -euo pipefail
+          set -uo pipefail
           chmod +x apk-injector/build_apk.sh
-          bash apk-injector/build_apk.sh
+          # The job log is not always downloadable, so compiler errors are also emitted as annotations.
+          if ! bash apk-injector/build_apk.sh 2>&1 | tee /tmp/apk.log; then
+            grep -E "error:|\.java:[0-9]+" /tmp/apk.log | head -15 | sed 's/^/::error::/' || true
+            tail -25 /tmp/apk.log | sed 's/^/::error::log::/' || true
+            exit 1
+          fi
+          set -e
           cp -f apk-injector/dist/loader.apk dist/loader.apk
           sha256sum dist/loader.apk | tee dist/loader.apk.sha256
 
@@ -137,6 +143,7 @@ jobs:
       - name: self-test java patcher against the python reference
         run: |
           set -euo pipefail
+          set -o pipefail
           mkdir -p build/selftest
           javac --release 11 -d build/selftest \
             apk-injector/src/com/loader/tool/ElfPatcher.java \
