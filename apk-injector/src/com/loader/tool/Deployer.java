@@ -114,8 +114,17 @@ final class Deployer {
                     "DIR=\"${APK%/base.apk}/lib/arm64\"",
                     "[ -f \"$DIR/libmain.so\" ] || { echo 'ERR: нет libmain.so'; exit 1; }",
                     "mkdir -p " + BACKUP,
-                    "[ -f " + BACKUP + "/libmain.so.orig ] || cp -p \"$DIR/libmain.so\" " + BACKUP + "/libmain.so.orig",
-                    "cp -f \"$DIR/libmain.so\" '" + orig.getAbsolutePath() + "'",
+                    // Always patch a pristine copy: after a first deploy the file on disk is *patched*, and patching it
+                    // again would fail (DT_RELACOUNT is already spent) or, worse, compile a second stub into it. The
+                    // backup made by the first deploy is the original.
+                    "if [ -f " + BACKUP + "/libmain.so.orig ]; then",
+                    "  cp -f " + BACKUP + "/libmain.so.orig '" + orig.getAbsolutePath() + "';",
+                    "  echo 'источник: бэкап оригинала';",
+                    "else",
+                    "  cp -p \"$DIR/libmain.so\" " + BACKUP + "/libmain.so.orig;",
+                    "  cp -f \"$DIR/libmain.so\" '" + orig.getAbsolutePath() + "';",
+                    "  echo 'источник: файл игры (первый деплой)';",
+                    "fi",
                     "chmod 644 '" + orig.getAbsolutePath() + "'",
                     "chown " + uid + ":" + uid + " '" + orig.getAbsolutePath() + "'",
                     "echo \"DIR=$DIR\"",
