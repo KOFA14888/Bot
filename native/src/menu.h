@@ -36,6 +36,7 @@ private:
     void draw_tab_buy(bool& changed);
     void draw_tab_telegram(bool& changed);
     void draw_tab_info(float fps, uint64_t now_ms);
+    void draw_tab_diag();
 };
 
 extern Menu g_menu;

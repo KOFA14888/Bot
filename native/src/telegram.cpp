@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -265,9 +266,21 @@ void enqueue(const std::string& text) {
     if (!g_cfg.tg_enabled) return;
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_token.empty() || g_chat.empty()) return;
-    if (g_queue.size() >= 24) g_queue.pop_front();
-    g_queue.push_back(text);
-    g_cv.notify_one();
+    // Telegram rejects messages over 4096 characters, and a diagnostics report is longer than that: split it on line
+    // boundaries so the operator receives the whole thing instead of an error.
+    constexpr size_t kChunk = 3300;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = std::min(text.size(), start + kChunk);
+        if (end < text.size()) {
+            const size_t nl = text.rfind('\n', end);
+            if (nl != std::string::npos && nl > start) end = nl + 1;
+        }
+        if (g_queue.size() >= 24) g_queue.pop_front();
+        g_queue.push_back(text.substr(start, end - start));
+        g_cv.notify_one();
+        start = end;
+    }
 }
 
 std::string status_line() {

@@ -107,9 +107,19 @@ void draw(float disp_w, float disp_h, const game::Snapshot& snap, const Config& 
             const bool targeted = e.is_target;
 
             if (e.on_screen) {
-                const float x0 = e.x0 * kx, x1 = e.x1 * kx;
+                float x0 = e.x0 * kx, x1 = e.x1 * kx;
                 const float y0 = e.y0 * ky, y1 = e.y1 * ky;
-                const float bw = x1 - x0, bh = y1 - y0;
+                // A player is taller than wide. A box that comes out wider than it is tall means one projected corner
+                // was off, and that is exactly the flat "расплющенный" rectangle from the screenshot: shrink the width
+                // around the box centre instead of drawing a pancake.
+                float bw = x1 - x0, bh = y1 - y0;
+                if (bh > 2.0f && bw > bh * 0.85f) {
+                    const float mid = (x0 + x1) * 0.5f;
+                    const float half = bh * 0.36f;
+                    x0 = mid - half;
+                    x1 = mid + half;
+                    bw = x1 - x0;
+                }
                 if (cfg.esp_box) {
                     if (targeted) {
                         dl->AddRectFilled({x0, y0}, {x1, y1}, col(1.0f, 0.9f, 0.2f, 0.10f));

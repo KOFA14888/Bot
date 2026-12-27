@@ -394,6 +394,26 @@ final class Deployer {
         }
     }
 
+    /**
+     * Copies the mod's diagnostics report out of the game's data dir to Download, where any file manager (and the chat
+     * app) can reach it. The game process cannot write to shared storage itself, root can.
+     */
+    static String fetchReport() throws IOException, InterruptedException {
+        final String src = "/data/data/" + PKG + "/files/standoff_report.txt";
+        final String dst = "/sdcard/Download/standoff_report.txt";
+        final String out = runRoot(String.join("\n",
+                "if [ -f " + src + " ]; then",
+                "  cp -f " + src + " " + dst,
+                "  chmod 644 " + dst,
+                "  echo OK: " + dst + " ($(wc -c < " + dst + ") байт)",
+                "  echo '--- начало отчёта ---'",
+                "  head -n 40 " + dst,
+                "else",
+                "  echo 'отчёта нет: мод ещё не запускался в игре (отчёт пишется через ~45 с после входа в матч)'",
+                "fi"));
+        return out.trim();
+    }
+
     static String randomPayloadName() {
         final StringBuilder sb = new StringBuilder("lib");
         final String alphabet = "abcdef0123456789";

@@ -20,6 +20,7 @@
 #include "actuate.h"
 #include "backends/imgui_impl_opengl3.h"
 #include "config.h"
+#include "diag.h"
 #include "esp.h"
 #include "game.h"
 #include "il2cpp.h"
@@ -120,11 +121,13 @@ void on_real_touch(int kind, float x, float y) {
 }
 
 void hk_ndem(void* self, const void* mi) {
-    game::on_tick(self);
-    // game::on_tick decides whether there is anything to write (aimbot target or bot steering); it returns false
-    // and does nothing when there is not.
-    game::apply_aim_angles(self);
+    // Order matters. The original first: it consumes the touch input and writes the view angles the player asked for.
+    // Writing our quaternions *before* it meant the game overwrote them in the same frame - the aimbot looked alive
+    // (writes counter grew) and did nothing on screen. So: run the game, take the snapshot, then overwrite the angles
+    // and push them into the transforms with xxsp().
     orig_ndem(self, mi);
+    game::on_tick(self);
+    if (game::apply_aim_angles(self)) game::apply_raw_aim(self);
 }
 
 jboolean hk_inject(JNIEnv* env, jobject thiz, jobject ev, jint flags) {
@@ -332,6 +335,8 @@ void bootstrap() {
         return;
     }
     off::g_active = prof;
+    diag::stage("build", true, "%s, extent=0x%llx size=%llu base=%p", prof->label, (unsigned long long)extent,
+                (unsigned long long)unity_size, reinterpret_cast<void*>(g_base));
     LOGI("сборка распознана: %s (extent=0x%llx size=%llu)", prof->label, (unsigned long long)extent,
          (unsigned long long)unity_size);
     game::set_build_status(prof->label);
@@ -369,8 +374,10 @@ void bootstrap() {
     }
     if (!il2_ok) {
         LOGE("il2cpp init failed (domain not ready)");
+        diag::stage("il2cpp", false, "domain не поднялся за 120 с");
         return;
     }
+    diag::stage("il2cpp", true, "api готов (domain=%p)", il2::g.domain);
     game::init(g_base);
     config_load();
     tg::init();
@@ -391,6 +398,7 @@ void bootstrap() {
     g_h_ndem = shadowhook_hook_func_addr(reinterpret_cast<void*>(g_base + off::cur().kLnxNdem), reinterpret_cast<void*>(hk_ndem),
                                         reinterpret_cast<void**>(&orig_ndem));
     LOGI("hooks: eglSwapBuffers=%p nativeInjectEvent=%p lnx.ndem=%p", g_h_swap, g_h_inject, g_h_ndem);
+    diag::stage("hooks", g_h_swap && g_h_inject && g_h_ndem, "swap=%p inject=%p ndem=%p", g_h_swap, g_h_inject, g_h_ndem);
     if (!g_h_swap || !g_h_inject || !g_h_ndem) {
         LOGE("hook installation failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
         if (g_h_swap) shadowhook_unhook(g_h_swap);
@@ -407,7 +415,9 @@ void bootstrap() {
     // The actuator needs its sink immediately; vm/thiz are filled in by ensure_ready (reflection) or by the first
     // real touch that passes through the hook.
     actuate::set_sink(&actuate_sink);
-    LOGI("standoff mod ready (touch injection: %s)", actuate::ensure_ready() ? "ready" : "pending");
+    const bool touch_ready = actuate::ensure_ready();
+    LOGI("standoff mod ready (touch injection: %s)", touch_ready ? "ready" : "pending");
+    diag::stage("touch", touch_ready, "инъекция тача %s", touch_ready ? "готова" : "нет (нужен первый реальный тап)");
 }
 
 }  // namespace

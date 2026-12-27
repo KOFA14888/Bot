@@ -1,5 +1,7 @@
 #include "menu.h"
 
+#include "diag.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -140,6 +142,11 @@ void Menu::draw_tab_bot(bool& changed) {
     if (ImGui::SliderFloat("Клетка сетки, м", &g_cfg.bot_cell, 0.5f, 3.0f, "%.1f")) changed = true;
 
     ImGui::Separator();
+    if (!g_cfg.joy_set || !g_cfg.fire_set) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Без калибровки бот не двигается и не стреляет.");
+        if (!g_cfg.joy_set) ImGui::TextWrapped("  - нет джойстика: «Захватить джойстик», затем коснись стика в игре");
+        if (!g_cfg.fire_set) ImGui::TextWrapped("  - нет кнопки огня: «Захватить кнопку огня», затем коснись её в игре");
+    }
     ImGui::TextDisabled("Калибровка HUD (нажми, затем коснись элемента в игре)");
     if (ImGui::Button("Захватить джойстик", ImVec2(-1.0f, 0.0f))) {
         actuate::calib_begin(actuate::CalibTarget::Joystick);
@@ -200,7 +207,19 @@ void Menu::draw_tab_stealth(bool& changed) {
 }
 
 void Menu::draw_tab_buy(bool& changed) {
-    changed |= ImGui::Checkbox("Авто-закупка включена", &g_cfg.buy);
+    if (ImGui::Checkbox("Авто-закупка включена", &g_cfg.buy)) {
+        changed = true;
+        // Switching the auto-buy on with an empty list is the most common "it does nothing": preset a sane loadout so
+        // the switch alone already works.
+        if (g_cfg.buy && g_cfg.buy_mask == 0) g_cfg.buy_mask = (1u << 0) | (1u << 2) | (1u << 10);
+    }
+    if (g_cfg.buy && g_cfg.buy_mask == 0) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Ничего не выбрано - закупать нечего.");
+        if (ImGui::Button("Выбрать стандартный набор (броня, AKR, HE)")) {
+            g_cfg.buy_mask = (1u << 0) | (1u << 2) | (1u << 10);
+            changed = true;
+        }
+    }
     if (ImGui::SliderInt("Интервал цикла, мс", &g_cfg.buy_interval_ms, 500, 10000)) changed = true;
     ImGui::Separator();
     ImGui::TextWrapped("Что покупать (по очереди, пока открыт магазин):");
@@ -330,9 +349,9 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
     if (ImGui::Begin("Standoff 2 · 1.2.0", &open, flags)) {
         // Section picker: two large arrows + a combo with every section. This is the reliable path on a phone; the tab
         // bar underneath mirrors the same selection for anyone who wants it.
-        static const char* k_labels[] = {"ESP", "Аим", "Бот", "Закуп", "Скрыт", "TG", "Инфо"};
-        static const char* k_full[] = {"ESP / Радар", "Aimbot", "Бот", "Авто-закупка", "Скрытность", "Telegram", "Инфо"};
-        constexpr int k_count = 7;
+        static const char* k_labels[] = {"ESP", "Аим", "Бот", "Закуп", "Скрыт", "TG", "Инфо", "Диаг"};
+        static const char* k_full[] = {"ESP / Радар", "Aimbot", "Бот", "Авто-закупка", "Скрытность", "Telegram", "Инфо", "Диагностика"};
+        constexpr int k_count = 8;
 
         ImGui::TextDisabled("Внутренний мод: ESP · Aimbot · Auto-buy · Telegram");
         ImGui::Separator();
@@ -402,6 +421,11 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
                 draw_tab_info(fps, now_ms);
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem(k_labels[7], nullptr, tab_flags(7))) {
+                section = 7;
+                draw_tab_diag();
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
         force_section = -1;
@@ -412,6 +436,46 @@ void Menu::draw(float disp_w, float disp_h, float fps, uint64_t now_ms) {
     capture = {wpos.x, wpos.y, wpos.x + wsize.x, wpos.y + wsize.y};
     has_capture = true;
     if (changed) config_mark_dirty();
+}
+
+
+void Menu::draw_tab_diag() {
+    // Every stage of the pipeline with its state: this is the answer to "what exactly does not work" - a screenshot of
+    // this tab is enough to tell which offset is dead, without adb or logcat.
+    ImGui::TextWrapped("Стадии: что мод реально смог сделать на этой сборке игры.");
+    ImGui::Separator();
+    const int n = diag::stage_count();
+    for (int i = 0; i < n; ++i) {
+        const char* name = nullptr;
+        const char* detail = nullptr;
+        bool ok = false;
+        if (!diag::stage_at(i, &name, &ok, &detail)) continue;
+        ImGui::TextColored(ok ? ImVec4(0.4f, 0.95f, 0.5f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s %s", ok ? "OK  " : "FAIL",
+                           name);
+        if (detail && detail[0]) ImGui::TextWrapped("     %s", detail);
+    }
+    ImGui::Separator();
+    if (ImGui::Button("Сохранить отчёт", ImVec2(-1.0f, 0.0f))) {
+        const char* p = diag::save();
+        diag::line("отчёт сохранён: %s", p ? p : "не удалось");
+    }
+    if (ImGui::Button("Отправить отчёт в Telegram", ImVec2(-1.0f, 0.0f))) {
+        if (!tg::enabled()) {
+            diag::line("отчёт не отправлен: Telegram не настроен");
+        } else {
+            tg::enqueue("=== отчёт мода ===\n" + diag::text());
+            diag::line("отчёт отправлен в Telegram");
+        }
+    }
+    ImGui::TextDisabled("Файл: %s", diag::path());
+    ImGui::Separator();
+    static char copy_buf[1];
+    (void)copy_buf;
+    if (ImGui::BeginChild("##report", ImVec2(0, 0), true)) {
+        const std::string r = diag::text();
+        ImGui::TextUnformatted(r.c_str());
+    }
+    ImGui::EndChild();
 }
 
 }  // namespace menu
